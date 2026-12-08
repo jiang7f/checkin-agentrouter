@@ -11,11 +11,6 @@ def feishu_text(content: str, *, align: str = 'left') -> dict:
 	return {'tag': 'div', 'text': {'tag': 'plain_text', 'content': content, 'text_align': align}}
 
 
-def _column(weight: int, content: str, *, align: str = 'left') -> dict:
-	elements = [feishu_text(content, align=align)] if content else []
-	return {'tag': 'column', 'width': 'weighted', 'weight': weight, 'elements': elements}
-
-
 def _money(value: float) -> str:
 	return f'${value:.2f}'
 
@@ -31,10 +26,14 @@ def format_daily_notification(
 	else:
 		title = '每日签到失败'
 	elements = [feishu_text(f'时间: {when:%Y-%m-%d %H:%M:%S}\n结果: {success_count}/{total_count}\n\n余额：')]
+	name_width = max((cell_len(row['name']) for row in account_details), default=0)
+	lines = []
+	commands = []
 	for row in account_details:
 		name = row['name']
+		name += ' ' * (name_width - cell_len(name))
 		if not row['success']:
-			columns = [_column(2, f'❌ {name}'), _column(5, row.get('failure_hint') or '签到失败')]
+			lines.append(f'❌ {name}  {row.get("failure_hint") or "签到失败"}')
 		else:
 			quota = row.get('after_quota')
 			mark = '✅' if quota is not None else '⚠️'
@@ -45,10 +44,16 @@ def format_daily_notification(
 				reward_text = f'（本次签到{amount}）'
 			else:
 				reward_text = '（本次奖励待核实）' if quota is not None else ''
-			columns = [_column(2, f'{mark} {name}'), _column(2, balance, align='right'), _column(3, reward_text)]
-		elements.append({'tag': 'column_set', 'flex_mode': 'none', 'horizontal_spacing': 'small', 'columns': columns})
+			line = f'{mark} {name}  {balance}'
+			lines.append(f'{line}  {reward_text}' if reward_text else line)
 		if command := row.get('action_command'):
-			elements.append(feishu_text(command))
+			commands.append(command)
+	if lines:
+		# A single preformatted block keeps all account rows compact on desktop and mobile.
+		body = '\n'.join(' '.join(line.splitlines()) for line in lines)
+		body = body.replace('```', '``\u200b`')
+		elements.append({'tag': 'markdown', 'content': f'```text\n{body}\n```', 'text_align': 'left'})
+	elements.extend(feishu_text(command) for command in dict.fromkeys(commands))
 	return title, elements
 
 

@@ -12,7 +12,7 @@ import os
 import sys
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -393,7 +393,15 @@ from utils.profiles import (
 	validate_profile_name,
 )
 from utils.proxy import get_playwright_proxy, get_proxy_server
-from utils.rate_limit import CheckinDeferred, cooldowns, note_limit, remaining_limit, retry_after_seconds
+from utils.rate_limit import (
+	CheckinDeferred,
+	ProviderRateLimited,
+	after_cooldown,
+	cooldowns,
+	note_limit,
+	remaining_limit,
+	retry_after_seconds,
+)
 from utils.report import format_account_report, format_daily_notification
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
@@ -771,6 +779,7 @@ def _capture_authorized_user(context, binding_page, provider_config, *, balances
 	origin = urlparse(provider_config.domain)
 	callback = provider_config.github_auth_path.rstrip('/')
 	user_info = provider_config.user_info_path.rstrip('/')
+	stages = {'/api/oauth/state': '授权入口', callback: '授权回调', provider_config.login_path.rstrip('/'): '官网登录页', user_info: '账号信息'}
 	callback_confirmed = False
 
 	async def on_response(response):
@@ -779,13 +788,17 @@ def _capture_authorized_user(context, binding_page, provider_config, *, balances
 		path = url.path.rstrip('/')
 		if (url.scheme, url.netloc) != (origin.scheme, origin.netloc):
 			return
-		if response.status == 429 and path in ('/api/oauth/state', callback, provider_config.login_path, user_info):
-			message = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
+		if response.status == 429 and path in stages:
+			seconds = retry_after_seconds(response.headers.get('retry-after'))
+			limit = note_limit(provider_config.domain, seconds, stages[path])
 			if path == user_info and future.done() and isinstance(future.result(), dict):
-				balances.setdefault(str(future.result()['id']), {'success': False, 'error': message, 'retryable': False})
+				balances.setdefault(str(future.result()['id']), {'success': False, 'error': str(limit), 'retryable': False, 'retry_after': seconds})
 				balance_ready.set()
 			if not future.done() and (path != user_info or callback_confirmed):
-				future.set_result(CheckinDeferred(message))
+				if callback_confirmed:
+					future.set_result(CheckinDeferred(f'官网已接受授权，身份尚未确认。{limit}'))
+				else:
+					future.set_result(limit)
 			return
 		if path not in (callback, user_info) or (path == user_info and not callback_confirmed):
 			return
@@ -956,7 +969,7 @@ async def perform_github_browser_login(
 ) -> BrowserLoginResult | None:
 	timeout_ms = settings.wait_timeout_ms
 	if limit := remaining_limit(provider_config.domain):
-		raise CheckinDeferred(limit)
+		raise limit
 	try:
 		context = await launch_login_context(settings, use_proxy=provider_config.use_proxy)
 	except Exception as exc:
@@ -1264,8 +1277,9 @@ def parse_live_balance(payload: object, api_user: str | None) -> dict | None:
 
 async def read_wallet_response(response, api_user, provider_config):
 	if response.status == 429:
-		message = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
-		return {'success': False, 'error': message, 'retryable': False}
+		seconds = retry_after_seconds(response.headers.get('retry-after'))
+		limit = note_limit(provider_config.domain, seconds, '钱包')
+		return {'success': False, 'error': str(limit), 'retryable': False, 'retry_after': seconds}
 	if response.status != 200:
 		if response.status == 403:
 			try:
@@ -1357,7 +1371,7 @@ async def read_saved_dashboard_balance(account_name, provider_config, profile_na
 
 async def _read_session_wallet(account, account_name, provider_config, cookies, api_user):
 	if limit := remaining_limit(provider_config.domain):
-		return {'success': False, 'error': limit, 'retryable': False}
+		return {'success': False, 'error': str(limit), 'retryable': False, 'retry_after': limit.pause.seconds_left}
 	if not api_user:
 		return {'success': False, 'error': '缺少账号身份，无法核实余额', 'retryable': False}
 	profile = account.browser_profile or account_name
@@ -1377,7 +1391,7 @@ async def _read_session_wallet(account, account_name, provider_config, cookies, 
 			api_user_override=api_user, use_proxy=provider_config.use_proxy,
 		)
 		if result and result.get('retry_after'):
-			result['error'] = note_limit(provider_config.domain, result['retry_after'])
+			result['error'] = str(note_limit(provider_config.domain, result['retry_after'], '钱包'))
 		if wallet_login_problem and result and result.get('use_dashboard') and result.get('retryable') is not True:
 			return wallet_login_problem
 		if has_wallet or not result or not result.get('use_dashboard') or not account.uses_github_browser():
@@ -1410,7 +1424,7 @@ async def query_session_user_info(
 			anchor=anchor, include_receipts=include_receipts,
 		)
 		if result.get('retry_after'):
-			result['error'] = note_limit(domain, result['retry_after'])
+			result['error'] = str(note_limit(domain, result['retry_after'], '账户流水'))
 		return result
 
 	# Before check-in, the same activity that identifies new rewards can also verify the opening balance.
@@ -1616,7 +1630,7 @@ async def query_previous_session_balance(
 					f'({attempt}/{max_attempt_count}): {error}'
 				)
 				if user_info_before.get('retryable') is False:
-					return user_info_before if '_checkin_credits' in user_info_before else None
+					return user_info_before if '_checkin_credits' in user_info_before or user_info_before.get('retry_after') else None
 			else:
 				print(
 					f'[WARN] {account_name}: No balance returned for previous session '
@@ -1638,6 +1652,14 @@ async def query_previous_session_balance(
 		return await run_attempts()
 
 
+def _cooldown_status(account_name, step):
+	def report(source, seconds):
+		message = f'{source}限流，等待 {seconds} 秒'
+		_set_account_step(step, message)
+		print(f'[WAIT] {account_name}: {message}')
+	return report
+
+
 def user_info_has_balance(user_info: dict | None) -> bool:
 	if not user_info or not user_info.get('success'):
 		return False
@@ -1649,6 +1671,23 @@ def user_info_has_balance(user_info: dict | None) -> bool:
 	return all(math.isfinite(value) and value >= 0 for value in (quota, used_quota)) and (
 		quota != 0 or used_quota != 0 or user_info.get('_live_balance') is True or user_info.get('_ledger_balance') is True
 	)
+
+
+def _balance_limited(reading) -> bool:
+	return bool(reading and reading.get('retry_after') and not user_info_has_balance(reading))
+
+
+async def _retry_limited_balance(first, domain, read_again, on_wait):
+	async def read():
+		reading = await read_again()
+		if _balance_limited(reading):
+			raise remaining_limit(domain) or note_limit(domain, reading['retry_after'], '余额')
+		return reading
+
+	try:
+		return await after_cooldown(domain, read, on_wait)
+	except ProviderRateLimited as exc:
+		return {**first, 'error': str(exc), 'retry_after': exc.pause.seconds_left}
 
 
 async def query_post_login_balance(
@@ -1743,17 +1782,25 @@ async def check_in_account(
 		if query_previous_balance:
 			user_info_before = await query_previous_session_balance(account, account_index, app_config)
 
+		if (provider_config.name == DEFAULT_PROFILE_PROVIDER and user_info_before and user_info_before.get('_checkin_credits')
+			and account_ledger.confirms_prior_checkin(user_info_before, load_last_session(account_name), at=int(time.time()))):
+			print(f'[INFO] {account_name}: 官网流水已确认今日签到入账')
+			_set_account_step(4, '官网已确认今日签到')
+			return True, user_info_before, {**user_info_before, '_run_credit': 0}
+
 		oauth_gate = _oauth_gate.get()
-		if oauth_gate is None:
-			started = int(time.time())
-			_set_account_step(2, 'GitHub OAuth 登录')
-			login_result = await login_with_github_browser(account, account_name, provider_config, account.provider)
-		else:
-			_set_account_step(2, '等待 GitHub 登录')
-			async with oauth_gate:
+		async def login():
+			if oauth_gate is not None:
+				_set_account_step(2, '等待 GitHub 登录')
+			async with oauth_gate if oauth_gate is not None else nullcontext():
+				if limit := remaining_limit(provider_config.domain):
+					raise limit
 				started = int(time.time())
 				_set_account_step(2, 'GitHub OAuth 登录')
-				login_result = await login_with_github_browser(account, account_name, provider_config, account.provider)
+				result = await login_with_github_browser(account, account_name, provider_config, account.provider)
+				return started, result
+
+		started, login_result = await after_cooldown(provider_config.domain, login, _cooldown_status(account_name, 2))
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
@@ -1765,6 +1812,14 @@ async def check_in_account(
 				provider_config,
 				login_result,
 			)
+			if _balance_limited(user_info_after):
+				# OAuth already succeeded. Only retry the balance using that authenticated session.
+				async def read_balance():
+					return await query_session_user_info(account, account_name, provider_config,
+						login_result.cookies, resolved_api_user, include_receipts=True)
+
+				user_info_after = await _retry_limited_balance(user_info_after, provider_config.domain,
+					read_balance, _cooldown_status(account_name, 3))
 			if user_info_after and '_checkin_credits' in user_info_after:
 				credit = account_ledger.checkin_credit(user_info_before, user_info_after, started)
 				user_info_after = {**user_info_after, '_run_credit': credit}
@@ -1847,6 +1902,16 @@ async def check_in_account_with_retries(
 			print(f'[FAILED] {account_name}: {hint}')
 			return last_result
 		user_info_before = await query_previous_session_balance(account, account_index, app_config, max_attempts=3)
+		if _balance_limited(user_info_before):
+			domain = app_config.get_provider(provider_name).domain
+
+			async def read_opening_balance():
+				return await query_previous_session_balance(account, account_index, app_config, max_attempts=1)
+
+			user_info_before = await _retry_limited_balance(user_info_before, domain, read_opening_balance,
+				_cooldown_status(account_name, 1))
+			if _balance_limited(user_info_before):
+				return False, None, user_info_before
 
 	for attempt in range(1, max_attempts + 1):
 		if attempt > 1:

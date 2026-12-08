@@ -154,3 +154,14 @@ def checkin_credit(before, after, started):
 		if not known_before:
 			return None
 	return round(sum(value for t, i, value in receipts if t >= started and (t, i) not in previous), 2)
+
+
+def confirms_prior_checkin(reading, session, *, at: int) -> bool:
+	"""Require a fresh, identity-matched receipt as well as today's saved successful session."""
+	if not reading or not session or not session.get('api_user') or reading.get('_account_id') != session['api_user']:
+		return False
+	day = datetime.fromtimestamp(at).date()
+	if session.get('checkin_date') != day.isoformat():
+		return False
+	midnight = int(datetime.combine(day, datetime.min.time()).timestamp())
+	return any(midnight <= timestamp <= at and amount > 0 for timestamp, _, amount in reading.get('_checkin_credits', ()))
