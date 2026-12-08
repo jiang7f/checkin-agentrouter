@@ -128,3 +128,43 @@ def test_old_interactive_flag_exits_without_launching_a_window(monkeypatch, caps
 	with pytest.raises(SystemExit) as result:
 		checkin.run_main()
 	assert result.value.code == 2 and '--verify' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('scenario', ['verified', 'unknown_adjustment', 'foreign_account', 'limited'])
+async def test_opening_balance_reads_activity_once_and_only_opens_wallet_when_needed(monkeypatch, scenario):
+	account = AccountConfig(name='chosen', cookies=None, provider='agentrouter', github_browser=True)
+	provider = ProviderConfig(name='agentrouter', domain=ORIGIN)
+	balance_history.remember(ORIGIN, '17', {'_live_balance': True, '_wallet_exact': True, 'quota': 10, 'used_quota': 5},
+		observed_at=datetime.fromisoformat(ANCHOR['observed_at']))
+	wallet = AsyncMock(return_value={'_live_balance': True, 'success': True, 'quota': 43, 'used_quota': 5})
+	monkeypatch.setattr(checkin, '_read_session_wallet', wallet)
+	requests = []
+
+	def activity(request):
+		requests.append(request.url.path)
+		assert request.headers['new-api-user'] == '17' and request.headers['cookie'] == 'session=example'
+		if scenario == 'limited':
+			return httpx.Response(429, headers={'Retry-After': '60'})
+		rows = [transaction(START + 1)]
+		if scenario == 'foreign_account':
+			rows[0]['user_id'] = 99
+		if scenario == 'unknown_adjustment':
+			rows.insert(0, transaction(START + 2, kind=1, content='refund'))
+		return httpx.Response(200, json={'success': True, 'data': {'total': len(rows), 'page': 1,
+			'page_size': account_ledger.PAGE_SIZE, 'items': rows}})
+
+	monkeypatch.setattr(checkin, 'make_http_client_kwargs', lambda *a, **k: {'transport': httpx.MockTransport(activity)})
+	result = await checkin.query_session_user_info(account, 'chosen', provider, {'session': 'example'}, '17',
+		before_checkin=True, include_receipts=True)
+	assert requests == ['/api/log/self']
+	if scenario == 'verified':
+		wallet.assert_not_awaited()
+		assert result['quota'] == 35 and result['_checkin_credits'] == [(START + 1, START + 1, 25)]
+		assert balance_history.last_reading(ORIGIN, '17')['quota'] == 10
+	elif scenario == 'limited':
+		wallet.assert_not_awaited()
+		assert result['retryable'] is False and result['retry_after'] == 60
+	else:
+		wallet.assert_awaited_once()
+		assert result['quota'] == 43
+		assert bool(result.get('_checkin_credits')) == (scenario == 'unknown_adjustment')

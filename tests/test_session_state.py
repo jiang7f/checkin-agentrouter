@@ -499,8 +499,8 @@ async def test_previous_balance_gate_serializes_cookie_queries(monkeypatch):
 	active = 0
 	max_active = 0
 
-	async def fake_query(*args, include_receipts=False):
-		assert include_receipts
+	async def fake_query(*args, include_receipts=False, before_checkin=False):
+		assert include_receipts and before_checkin
 		nonlocal active, max_active
 		active += 1
 		max_active = max(max_active, active)

@@ -1387,33 +1387,53 @@ async def _read_session_wallet(account, account_name, provider_config, cookies, 
 	return result
 
 
-def _read_account_ledger(account, account_name, provider, cookies, user, wallet, *, include_receipts):
+def _read_account_ledger(account, account_name, provider, cookies, user, wallet, *, anchor, include_receipts):
 	try:
 		with httpx.Client(**make_http_client_kwargs(account_name, use_proxy=provider.use_proxy)) as client:
 			client.cookies.update(cookies)
 			return account_ledger.read_account_ledger(client, provider.domain, make_request_headers(provider, account, user),
-				user, wallet, balance_history.last_reading(provider.domain, user), include_receipts=include_receipts)
+				user, wallet, anchor, include_receipts=include_receipts)
 	except (ValueError, httpx.HTTPError):
 		return wallet
 
 
-async def query_session_user_info(account, account_name, provider_config, cookies, api_user, *, wallet=None, include_receipts=False):
+async def query_session_user_info(
+	account, account_name, provider_config, cookies, api_user, *, wallet=None, include_receipts=False, before_checkin=False,
+):
 	"""Shared reader for standalone balances and both sides of an OAuth check-in."""
+	domain = provider_config.domain
+	ledger_available = provider_config.name == DEFAULT_PROFILE_PROVIDER and bool(cookies) and str(api_user).isdecimal()
+
+	async def read_ledger(reading, anchor):
+		result = await asyncio.to_thread(
+			_read_account_ledger, account, account_name, provider_config, cookies, api_user, reading,
+			anchor=anchor, include_receipts=include_receipts,
+		)
+		if result.get('retry_after'):
+			result['error'] = note_limit(domain, result['retry_after'])
+		return result
+
+	# Before check-in, the same activity that identifies new rewards can also verify the opening balance.
+	activity = None
+	if before_checkin and wallet is None and ledger_available and not remaining_limit(domain):
+		anchor = balance_history.last_reading(domain, api_user)
+		if anchor and anchor['exact'] and datetime.fromisoformat(anchor['observed_at']).timestamp() <= time.time():
+			activity = await read_ledger({}, anchor)
+			if user_info_has_balance(activity) or activity.get('retry_after'):
+				return activity
+
 	if wallet is None:
 		wallet = await _read_session_wallet(account, account_name, provider_config, cookies, api_user)
 	if not wallet:
 		return wallet
 	if wallet.get('_live_balance'):
-		balance_history.remember(provider_config.domain, api_user, wallet)
-	if (provider_config.name == DEFAULT_PROFILE_PROVIDER and cookies and str(api_user).isdecimal()
-		and (wallet.get('verification_required') or wallet.get('retryable') is True
-			or (include_receipts and wallet.get('_live_balance')))
-		and not remaining_limit(provider_config.domain)):
-		result = await asyncio.to_thread(_read_account_ledger, account, account_name, provider_config, cookies, api_user, wallet,
-			include_receipts=include_receipts)
-		if result.get('retry_after'):
-			result['error'] = note_limit(provider_config.domain, result['retry_after'])
-		return result
+		balance_history.remember(domain, api_user, wallet)
+	if (ledger_available and not remaining_limit(domain) and (wallet.get('verification_required')
+		or wallet.get('retryable') is True or (include_receipts and wallet.get('_live_balance')))):
+		if activity is not None:
+			# The first read could not reconcile a balance, but may contain verified reward receipts.
+			return {**wallet, **activity}
+		return await read_ledger(wallet, balance_history.last_reading(domain, api_user))
 	return wallet
 
 
@@ -1583,7 +1603,8 @@ async def query_previous_session_balance(
 		for attempt in range(1, max_attempt_count + 1):
 			_set_account_step(1, f'查询签到前余额 {attempt}/{max_attempt_count}')
 			user_info_before = await query_session_user_info(
-				account, account_name, provider_config, previous_session.get('cookies'), str(expected_user), include_receipts=True
+				account, account_name, provider_config, previous_session.get('cookies'), str(expected_user),
+				include_receipts=True, before_checkin=True,
 			)
 			if user_info_before:
 				if user_info_has_balance(user_info_before):
