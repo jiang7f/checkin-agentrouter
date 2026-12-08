@@ -41,11 +41,11 @@ def format_daily_notification(
 			reward = row.get('check_in_reward')
 			if reward is not None:
 				amount = f'{reward:+.2f}'.rstrip('0').rstrip('.')
-				reward_text = f'（本次签到{amount}）'
+				reward_text = f'(本次{amount})'
 			else:
-				reward_text = '（本次奖励待核实）' if quota is not None else ''
+				reward_text = '(本次奖励待核实)' if quota is not None else ''
 			line = f'{mark} {name}  {balance}'
-			lines.append(f'{line}  {reward_text}' if reward_text else line)
+			lines.append(f'{line} {reward_text}' if reward_text else line)
 		if command := row.get('action_command'):
 			commands.append(command)
 	if lines:

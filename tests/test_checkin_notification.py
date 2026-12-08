@@ -27,8 +27,8 @@ def test_feishu_matches_daily_template_with_current_run_rewards():
 	assert title == '每日签到成功'
 	assert meta['text']['content'] == '时间: 2026-11-11 12:12:14\n结果: 2/2\n\n余额：'
 	assert account_lines(table) == [
-		'✅ jiang7f  $452.74  （本次签到+25）',
-		'✅ llj      $1605.38  （本次签到+0）',
+		'✅ jiang7f  $452.74 (本次+25)',
+		'✅ llj      $1605.38 (本次+0)',
 	]
 
 
@@ -70,7 +70,7 @@ def test_feishu_keeps_verified_fractional_reward_even_if_balance_is_missing_and_
 	)
 
 	assert title == '每日签到未全部完成' and '结果: 1/2' in meta['text']['content']
-	assert account_lines(table) == ['⚠️ normal  余额未取得  （本次签到+1.25）', '❌ 中      需要重新登录']
+	assert account_lines(table) == ['⚠️ normal  余额未取得 (本次+1.25)', '❌ 中      需要重新登录']
 	assert command['text']['content'] == 'checkin-agentrouter add 中'
 
 
@@ -84,7 +84,7 @@ def test_format_daily_notification_omits_reward_when_no_previous_session():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert account_lines(row) == ['✅ first  $31.80  （本次奖励待核实）']
+	assert account_lines(row) == ['✅ first  $31.80 (本次奖励待核实)']
 
 
 def test_should_send_notification_when_always_notify_enabled(monkeypatch):
