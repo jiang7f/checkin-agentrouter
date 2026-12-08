@@ -1782,12 +1782,6 @@ async def check_in_account(
 		if query_previous_balance:
 			user_info_before = await query_previous_session_balance(account, account_index, app_config)
 
-		if (provider_config.name == DEFAULT_PROFILE_PROVIDER and user_info_before and user_info_before.get('_checkin_credits')
-			and account_ledger.confirms_prior_checkin(user_info_before, load_last_session(account_name), at=int(time.time()))):
-			print(f'[INFO] {account_name}: 官网流水已确认今日签到入账')
-			_set_account_step(4, '官网已确认今日签到')
-			return True, user_info_before, {**user_info_before, '_run_credit': 0}
-
 		oauth_gate = _oauth_gate.get()
 		async def login():
 			if oauth_gate is not None:

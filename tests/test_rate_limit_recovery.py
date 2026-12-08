@@ -1,11 +1,11 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import checkin
-from utils import account_ledger, rate_limit
+from utils import rate_limit
 from utils.config import AccountConfig, AppConfig, ProviderConfig
 
 DOMAIN = 'https://agentrouter.example'
@@ -77,7 +77,9 @@ async def test_daily_run_waits_for_only_the_unfinished_step(monkeypatch, timer, 
 	after = {'success': True, 'quota': 75, 'used_quota': 1, '_account_id': '17'}
 	session = {'api_user': '17', 'checkin_date': datetime.fromtimestamp(at).date().isoformat()}
 	if stage in ('opening', 'receipt'):
-		before['_checkin_credits'] = [(at, 1, 25)]
+		before.update(_checkin_credits=[(at - 10, 1, 25)], _ledger_coverage=at - 60)
+		after = dict(before)
+
 	monkeypatch.setattr(checkin, 'load_last_session', lambda *_: session)
 	monkeypatch.setattr(checkin, 'get_profile_status', lambda *a, **kw: 'valid')
 	saved = Mock()
@@ -109,25 +111,25 @@ async def test_daily_run_waits_for_only_the_unfinished_step(monkeypatch, timer, 
 	assert timer[1] == ([] if stage == 'receipt' else [60])
 	if stage in ('opening', 'receipt'):
 		assert result['quota'] == 50 and result['_run_credit'] == 0
-		assert previous.await_count == (2 if stage == 'opening' else 1)
-		login.assert_not_awaited()
-		saved.assert_not_called()
 	else:
 		assert result == after
-		assert login.await_count == (2 if stage == 'login' else 1)
-		close.assert_awaited_once()
-		assert read.await_count == (1 if stage == 'balance' else 0)
-		saved.assert_called_once()
+	assert previous.await_count == (2 if stage == 'opening' else 1)
+	assert login.await_count == (2 if stage == 'login' else 1)
+	close.assert_awaited_once()
+	assert read.await_count == (1 if stage == 'balance' else 0)
+	saved.assert_called_once()
 
 
-def test_duplicate_check_requires_matching_identity_and_a_current_official_receipt():
-	now = datetime(2026, 12, 8, 10)
-	today = int(now.timestamp())
-	yesterday = int((now - timedelta(days=1)).timestamp())
-	reading = {'_account_id': '17', '_checkin_credits': [(today - 1, 123, 25)]}
-	session = {'api_user': '17', 'checkin_date': '2026-12-08'}
-	assert account_ledger.confirms_prior_checkin(reading, session, at=today)
-	for bad_session in ({**session, 'api_user': '99'}, {**session, 'checkin_date': '2026-12-07'}, None):
-		assert not account_ledger.confirms_prior_checkin(reading, bad_session, at=today)
-	for receipts in ([], [(yesterday, 123, 25)], [(today + 1, 123, 25)], [(today - 1, 123, 0)]):
-		assert not account_ledger.confirms_prior_checkin({**reading, '_checkin_credits': receipts}, session, at=today)
+async def test_today_credit_cannot_mask_a_failed_new_oauth(monkeypatch, timer):
+	account = AccountConfig(name='chosen', provider='agentrouter', cookies=None, github_browser=True)
+	config = AppConfig({'agentrouter': ProviderConfig(name='agentrouter', domain=DOMAIN)})
+	now = datetime.now()
+	receipt = {'success': True, '_account_id': '17', '_checkin_credits': [(int(now.timestamp()) - 10, 1, 25)]}
+	monkeypatch.setattr(checkin, 'load_last_session', lambda *_: {'api_user': '17', 'checkin_date': now.date().isoformat()})
+	login = AsyncMock(return_value=None)
+	close = AsyncMock()
+	monkeypatch.setattr(checkin, 'login_with_github_browser', login)
+	monkeypatch.setattr(checkin, 'query_post_login_balance', close)
+	assert await checkin.check_in_account(account, 0, config, user_info_before=receipt, query_previous_balance=False) == (False, receipt, None)
+	login.assert_awaited_once()
+	close.assert_not_awaited()
