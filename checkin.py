@@ -262,10 +262,10 @@ def _format_progress_result(result: dict) -> str:
 	quota = detail.get('after_quota')
 	reward = detail.get('check_in_reward')
 	if quota is None:
-		return f'已签到 · 本次签到 +${reward:.2f}' if reward is not None else '已签到 · 余额未取得'
+		return f'已签到 · 本次签到 +${reward_amount(reward)}' if reward is not None else '已签到 · 余额未取得'
 	parts.append(f'余额 ${quota:.2f}')
 	if reward is not None:
-		parts.append(f'(+${reward:.2f})')
+		parts.append(f'(+${reward_amount(reward)})')
 	return ' '.join(parts)
 
 
@@ -402,7 +402,7 @@ from utils.rate_limit import (
 	remaining_limit,
 	retry_after_seconds,
 )
-from utils.report import format_account_report, format_daily_notification
+from utils.report import format_account_report, format_daily_notification, reward_amount
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 LAST_SESSIONS_FILE = 'last_sessions.json'
@@ -1401,18 +1401,19 @@ async def _read_session_wallet(account, account_name, provider_config, cookies, 
 	return result
 
 
-def _read_account_ledger(account, account_name, provider, cookies, user, wallet, *, anchor, include_receipts):
+def _read_account_ledger(account, account_name, provider, cookies, user, wallet, *, anchor, include_receipts, receipts_since=None):
 	try:
 		with httpx.Client(**make_http_client_kwargs(account_name, use_proxy=provider.use_proxy)) as client:
 			client.cookies.update(cookies)
 			return account_ledger.read_account_ledger(client, provider.domain, make_request_headers(provider, account, user),
-				user, wallet, anchor, include_receipts=include_receipts)
+				user, wallet, anchor, include_receipts=include_receipts, receipts_since=receipts_since)
 	except (ValueError, httpx.HTTPError):
 		return wallet
 
 
 async def query_session_user_info(
 	account, account_name, provider_config, cookies, api_user, *, wallet=None, include_receipts=False, before_checkin=False,
+	receipts_since=None,
 ):
 	"""Shared reader for standalone balances and both sides of an OAuth check-in."""
 	domain = provider_config.domain
@@ -1421,7 +1422,7 @@ async def query_session_user_info(
 	async def read_ledger(reading, anchor):
 		result = await asyncio.to_thread(
 			_read_account_ledger, account, account_name, provider_config, cookies, api_user, reading,
-			anchor=anchor, include_receipts=include_receipts,
+			anchor=anchor, include_receipts=include_receipts, receipts_since=receipts_since,
 		)
 		if result.get('retry_after'):
 			result['error'] = str(note_limit(domain, result['retry_after'], '账户流水'))
@@ -1729,6 +1730,8 @@ async def query_post_login_balance(
 							),
 						}
 					return user_info
+				if '_checkin_credits' in user_info:
+					last_problem = user_info
 				error = user_info.get('error', 'zero balance placeholder') if user_info else 'No response'
 				print(
 					f'[WARN] {account_name}: Post-login balance query failed '
@@ -1753,6 +1756,50 @@ async def query_post_login_balance(
 	_set_account_step(3, '等待查询签到后余额')
 	async with gate.hold(post_login=True):
 		return await run_attempts()
+
+
+async def settle_checkin_reward(account, name, provider, login, before, after, started):
+	"""Use this login's activity. Recheck delayed postings once without submitting another check-in."""
+	if not after or not login.api_user or ('_checkin_credits' not in after and not after.get('_live_balance')):
+		return after
+	if after.get('_account_id') != login.api_user:
+		return {'success': False, 'error': '钱包返回的账号与本次登录不符', 'retryable': False}
+	def wallet_still_pending(reading, credit):
+		return (credit is not None and credit > 0 and reading.get('_live_balance')
+			and reading.get('_last_adjustment', started) < started and account_ledger.wallet_change(before, reading) == 0)
+
+	amount = account_ledger.checkin_credit(before, after, started)
+	fallback = after
+	if amount is not None:
+		# A separate wallet response can arrive before the credit is posted.
+		if not wallet_still_pending(after, amount):
+			return {**after, '_run_credit': amount}
+		fallback = {'success': False, 'error': '奖励已到账，钱包余额待更新', '_run_credit': amount}
+	if ((before or {}).get('_account_id') not in (None, login.api_user) or not login.cookies.get('session')
+		or after.get('retry_after') or remaining_limit(provider.domain)):
+		return fallback
+
+	await asyncio.sleep(1)
+	gate = _balance_query_gate.get()
+	async with gate.hold(post_login=True) if gate is not None else nullcontext():
+		if remaining_limit(provider.domain):
+			return fallback
+		try:
+			refreshed = await query_session_user_info(account, name, provider, login.cookies, login.api_user,
+				include_receipts=True, receipts_since=started)
+		except (httpx.HTTPError, OSError):
+			return fallback
+	if not refreshed or refreshed.get('_account_id') != login.api_user:
+		return fallback
+	confirmed = account_ledger.checkin_credit(before, refreshed, started, confirm_unchanged=True)
+	if amount is not None and (confirmed is None or confirmed == 0):
+		confirmed = amount
+	if wallet_still_pending(refreshed, confirmed):
+		return {'success': False, 'error': '奖励已到账，钱包余额待更新', '_run_credit': confirmed}
+	# If a new credit arrived after the first wallet reading, that reading is no longer current.
+	if user_info_has_balance(refreshed) or confirmed is not None:
+		return {**refreshed, '_run_credit': confirmed}
+	return refreshed if not user_info_has_balance(after) else fallback
 
 
 async def check_in_account(
@@ -1814,9 +1861,10 @@ async def check_in_account(
 
 				user_info_after = await _retry_limited_balance(user_info_after, provider_config.domain,
 					read_balance, _cooldown_status(account_name, 3))
-			if user_info_after and '_checkin_credits' in user_info_after:
-				credit = account_ledger.checkin_credit(user_info_before, user_info_after, started)
-				user_info_after = {**user_info_after, '_run_credit': credit}
+			if provider_config.name == DEFAULT_PROFILE_PROVIDER:
+				user_info_after = await settle_checkin_reward(
+					account, account_name, provider_config, login_result, user_info_before, user_info_after, started,
+				)
 			if user_info_after and user_info_after.get('success'):
 				print(user_info_after.get('display', f'余额 ${user_info_after["quota"]:.2f}'))
 			print(f'[INFO] {account_name}: Check-in completed automatically (triggered by GitHub OAuth login)')
@@ -2045,7 +2093,9 @@ async def process_account_for_main(
 			before_id = (user_info_before or {}).get('_account_id')
 			after_id = user_info_after.get('_account_id')
 			same_user = not (before_id and after_id and before_id != after_id)
-			if credit is None and same_user and user_info_has_balance(user_info_before) and user_info_has_balance(user_info_after):
+			uses_agentrouter_receipts = account.provider == DEFAULT_PROFILE_PROVIDER and account.uses_github_browser()
+			if (not uses_agentrouter_receipts and credit is None and same_user
+				and user_info_has_balance(user_info_before) and user_info_has_balance(user_info_after)):
 				credit = calculate_check_in_reward(user_info_before, user_info_after)
 			account_detail['check_in_reward'] = credit
 			today = datetime.now().date()

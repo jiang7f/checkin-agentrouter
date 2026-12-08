@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -19,7 +19,7 @@ def transaction(ts, kind=4, quota=0, content='每日签到成功，增加额度 
 	return {'user_id': 17, 'created_at': ts, 'id': ts, 'type': kind, 'quota': quota, 'content': content, **extra}
 
 
-def lookup(rows, *, anchor=ANCHOR, wallet=BLOCKED, pages=None, include_receipts=True):
+def lookup(rows, *, anchor=ANCHOR, wallet=BLOCKED, pages=None, include_receipts=True, receipts_since=None):
 	requests = []
 	def handle(request):
 		page = int(request.url.params['p'])
@@ -35,7 +35,7 @@ def lookup(rows, *, anchor=ANCHOR, wallet=BLOCKED, pages=None, include_receipts=
 
 	with httpx.Client(transport=httpx.MockTransport(handle)) as client:
 		result = account_ledger.read_account_ledger(client, ORIGIN, {'new-api-user':'17'}, '17', wallet,
-			anchor, include_receipts=include_receipts)
+			anchor, include_receipts=include_receipts, receipts_since=receipts_since)
 	return result, requests
 
 
@@ -47,7 +47,7 @@ def test_reconcile_exact_wallet_debits_and_distinguish_this_run_from_earlier_rec
 	assert after['used_quota'] == pytest.approx(3.5 + 123456/500000)
 	assert after['balance_source'] == 'ledger'
 	assert account_ledger.checkin_credit(before, after, START) == 25
-	assert account_ledger.checkin_credit(after, after, START+10) == 0
+	assert account_ledger.checkin_credit(after, after, START+10, confirm_unchanged=True) is None
 	assert account_ledger.checkin_credit(None, after, START+1) is None
 	assert account_ledger.checkin_credit(before, after, START+1) == 25
 
@@ -91,6 +91,121 @@ def test_optional_ledger_failure_preserves_wallet_and_rate_limit():
 	assert result == wallet
 	result, _ = lookup([transaction(START-86400)])
 	assert account_ledger.checkin_credit(None, result, START) is None  # yesterday's receipt doesn't prove a duplicate
+
+
+def test_reward_on_second_page_with_a_reused_id_and_boundary_receipt(monkeypatch):
+	monkeypatch.setattr(account_ledger, 'PAGE_SIZE', 2)
+	old = transaction(START - 100, id=17)
+	before, _ = lookup([old])
+	rows = [transaction(START + 2, 2, 10, 'usage'), transaction(START + 1, 2, 10, 'usage'),
+		transaction(START, id=17), old]
+	wallet = {'success': True, '_live_balance': True, 'quota': 35, 'used_quota': 1}
+	after, pages = lookup(rows, wallet=wallet, receipts_since=START)
+	assert pages == [1, 2]
+	assert account_ledger.checkin_credit(before, after, START) == 25
+	assert account_ledger.checkin_credit(None, after, START) is None
+	assert account_ledger.checkin_credit({**before, '_account_id': '99'}, after, START) is None
+	limited, _ = lookup(rows, wallet=wallet)
+	assert account_ledger.checkin_credit(before, limited, START, confirm_unchanged=True) is None
+
+
+@pytest.mark.parametrize(('scenario', 'label', 'balance', 'reads'), [
+	('credit_and_usage', '本次签到+25', '122.00', 0),
+	('delayed_credit', '本次签到+1.25', '101.25', 1),
+	('delayed_wallet', '本次签到+25', '125.00', 1),
+	('wallet_still_behind', '本次签到+25', None, 1),
+	('tiny_credit', '本次签到+0.0004', '100.00', 0),
+	('zero_receipt', '本次签到+0', '100.00', 0),
+	('unchanged_total_with_usage', '本次签到+0', '97.00', 1),
+	('old_receipt_only', '本次奖励待核实', '100.00', 1),
+	('unrelated_topup', '本次奖励待核实', '125.00', 1),
+	('multiple_receipts', '本次奖励待核实', '150.00', 1),
+])
+async def test_run_submits_once_and_reports_only_its_reward(monkeypatch, capsys, scenario, label, balance, reads):
+	clock = [START]
+	monkeypatch.setattr(checkin.time, 'time', lambda: clock[0])
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+	old = transaction(START - 100)
+	usage = transaction(START + 2, 2, 1_500_000, 'usage')
+
+	def snapshot(events, quota, used=10):
+		wallet = checkin.parse_live_balance({'success': True, 'data': {'id': 17,
+			'quota': round(quota * 500_000), 'used_quota': used * 500_000}}, '17')
+		return lookup([*events, old], wallet=wallet)[0]
+
+	before = snapshot([], 100)
+	fresh = before.copy()
+	if scenario == 'credit_and_usage':
+		fresh = snapshot([usage, transaction(START + 1)], 122, 13)
+	elif scenario == 'delayed_credit':
+		fresh = snapshot([transaction(START + 1, content='每日签到成功，增加额度 $1.25 额度')], 101.25)
+	elif scenario == 'delayed_wallet':
+		fresh = snapshot([transaction(START + 1)], 125)
+	elif scenario == 'wallet_still_behind':
+		fresh = snapshot([transaction(START + 1)], 100)
+	elif scenario in ('tiny_credit', 'zero_receipt'):
+		reward = 0.0004 if scenario == 'tiny_credit' else 0
+		fresh = snapshot([transaction(START + 1, content=f'每日签到成功，增加额度 ${reward} 额度')], 100 + reward)
+	elif scenario == 'unchanged_total_with_usage':
+		fresh = snapshot([usage], 97, 13)
+	elif scenario == 'old_receipt_only':
+		fresh = lookup([old], anchor={**ANCHOR, 'quota': 100, 'used_quota': 10})[0]
+	elif scenario == 'unrelated_topup':
+		fresh = snapshot([transaction(START + 1, 1, 0, 'top-up')], 125)
+	elif scenario == 'multiple_receipts':
+		fresh = snapshot([transaction(START + 2), transaction(START + 1)], 150)
+
+	steps = []
+	account = AccountConfig(name='chosen', cookies=None, provider='agentrouter', github_browser=True)
+	config = AppConfig({'agentrouter': ProviderConfig(name='agentrouter', domain=ORIGIN)})
+	monkeypatch.setattr(checkin.AppConfig, 'load_from_env', lambda: config)
+	monkeypatch.setattr(checkin, 'load_all_accounts', lambda: [account])
+	monkeypatch.setattr(checkin, 'load_last_session', lambda *_: {'api_user': '17', 'checkin_date': datetime.fromtimestamp(START).date().isoformat()})
+	monkeypatch.setattr(checkin, 'get_profile_status', lambda *a, **k: 'valid')
+	monkeypatch.setattr(checkin, 'save_last_session', Mock())
+	monkeypatch.setattr(checkin, 'save_balance_hash', Mock())
+	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: None)
+	monkeypatch.setenv('ALWAYS_NOTIFY', 'true')
+	push = Mock()
+	monkeypatch.setattr(checkin.notify, 'push_message', push)
+
+	async def opening(*a, **kw):
+		steps.append('opening')
+		return before
+
+	async def submit(*a, **kw):
+		steps.append('submit')
+		clock[0] += 2
+		return checkin.BrowserLoginResult({'session': 'test'}, '17')
+
+	async def closing(*a, **kw):
+		steps.append('closing')
+		if scenario == 'delayed_wallet':
+			return snapshot([transaction(START + 1)], 100)
+		return before.copy() if scenario in ('delayed_credit', 'wallet_still_behind') else fresh
+
+	monkeypatch.setattr(checkin, 'query_previous_session_balance', opening)
+	monkeypatch.setattr(checkin, 'login_with_github_browser', submit)
+	monkeypatch.setattr(checkin, 'query_post_login_balance', closing)
+	reread = AsyncMock(return_value=fresh)
+	monkeypatch.setattr(checkin, 'query_session_user_info', reread)
+	with pytest.raises(SystemExit) as result:
+		await checkin.main()
+	assert result.value.code == 0 and steps == ['opening', 'submit', 'closing']
+	assert reread.await_count == reads
+	message = push.call_args.args[1][0]['content']
+	terminal = capsys.readouterr().out
+	if balance is None:
+		assert f'⚠️ chosen  余额获取失败  （{label}）' in message
+		assert '奖励已到账，钱包余额待更新' in terminal
+	else:
+		assert f'✅ chosen  ${balance}  （{label}）' in message
+		assert f'余额 ${balance}' in terminal
+	if label == '本次奖励待核实':
+		assert label in terminal and '本次签到 +$0' not in terminal
+	else:
+		amount = label.split('+')[1]
+		assert f'本次签到 +${amount}' in terminal
 
 
 async def test_balance_and_post_oauth_use_the_ledger_without_saving_a_derived_wallet(monkeypatch, capsys):

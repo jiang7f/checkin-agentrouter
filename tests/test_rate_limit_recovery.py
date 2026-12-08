@@ -77,7 +77,8 @@ async def test_daily_run_waits_for_only_the_unfinished_step(monkeypatch, timer, 
 	after = {'success': True, 'quota': 75, 'used_quota': 1, '_account_id': '17'}
 	session = {'api_user': '17', 'checkin_date': datetime.fromtimestamp(at).date().isoformat()}
 	if stage in ('opening', 'receipt'):
-		before.update(_checkin_credits=[(at - 10, 1, 25)], _ledger_coverage=at - 60)
+		before.update(_checkin_credits=[(at - 10, 1, 25)], _ledger_coverage=at - 60,
+			_live_balance=True, _wallet_exact=True, _last_adjustment=0)
 		after = dict(before)
 
 	monkeypatch.setattr(checkin, 'load_last_session', lambda *_: session)
@@ -116,7 +117,7 @@ async def test_daily_run_waits_for_only_the_unfinished_step(monkeypatch, timer, 
 	assert previous.await_count == (2 if stage == 'opening' else 1)
 	assert login.await_count == (2 if stage == 'login' else 1)
 	close.assert_awaited_once()
-	assert read.await_count == (1 if stage == 'balance' else 0)
+	assert read.await_count == (0 if stage == 'login' else 1)
 	saved.assert_called_once()
 
 

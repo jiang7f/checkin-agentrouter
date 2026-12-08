@@ -84,10 +84,10 @@ def _reconcile(anchor, boundary, entries):
 	if balance < 0:
 		return None
 	return {'success': True, 'quota': float(balance), 'used_quota': float(used + debits),
-		'balance_source': 'ledger', '_ledger_balance': True}
+		'balance_source': 'ledger', '_ledger_balance': True, '_wallet_exact': bool(anchor.get('exact'))}
 
 
-def read_account_ledger(client, domain, headers, user, wallet, anchor, *, include_receipts=False):
+def read_account_ledger(client, domain, headers, user, wallet, anchor, *, include_receipts=False, receipts_since=None):
 	"""Return the original wallet when the official ledger cannot corroborate a reading."""
 	boundary = int(datetime.fromisoformat(anchor['observed_at']).timestamp()) if anchor else 0
 	entries, seen = [], set()
@@ -111,7 +111,7 @@ def read_account_ledger(client, domain, headers, user, wallet, anchor, *, includ
 			if total != initial_total:
 				raise IncompleteLedger
 			for row in rows:
-				key = (row.timestamp, row.id)
+				key = (row.timestamp, row.id)  # The provider reuses IDs at different timestamps.
 				if key in seen or (entries and row.timestamp > entries[-1].timestamp):
 					raise IncompleteLedger
 				seen.add(key)
@@ -120,37 +120,65 @@ def read_account_ledger(client, domain, headers, user, wallet, anchor, *, includ
 				coverage = 0
 				break
 			coverage = rows[-1].timestamp  # Only events strictly newer are known to be complete.
-			if wallet.get('success') or not anchor or coverage < boundary:
+			need_wallet = anchor and not wallet.get('success') and coverage >= boundary
+			need_receipts = include_receipts and receipts_since is not None and coverage >= receipts_since
+			if not (need_wallet or need_receipts):
 				break
 	except (httpx.HTTPError, ValueError):
 		return wallet
-	if coverage is None or not entries:
+	if coverage is None:
 		return wallet
 	result = wallet
-	if anchor and not wallet.get('success') and coverage < boundary:
+	if entries and anchor and not wallet.get('success') and coverage < boundary:
 		result = _reconcile(anchor, boundary, entries) or wallet
 	if not include_receipts:
 		return result
-	credits = [(e.timestamp, e.id, float(reward)) for e in entries if (reward := e.reward) is not None]
-	return {**result, '_ledger_coverage': coverage, '_checkin_credits': credits, '_account_id': str(user)}
+	credits = []
+	last_adjustment = 0
+	for entry in entries:
+		if (reward := entry.reward) is not None:
+			credits.append((entry.timestamp, entry.id, reward))
+		elif entry.kind != 2 or entry.quota < 0:
+			last_adjustment = max(last_adjustment, entry.timestamp)
+	return {**result, '_ledger_coverage': coverage, '_checkin_credits': credits, '_account_id': str(user),
+		'_last_adjustment': last_adjustment}
 
 
-def checkin_credit(before, after, started):
-	"""Attribute only new official check-in receipts in this run's time window."""
-	if not after or after.get('_ledger_coverage', started) >= started:
+def wallet_change(before, after):
+	"""Change in total funds across two exact readings of the same account."""
+	if not (before and after and before.get('success') and after.get('success')
+		and before.get('_account_id') and before['_account_id'] == after.get('_account_id')
+		and before.get('_wallet_exact') and after.get('_wallet_exact')):
 		return None
-	previous = set()
-	if before and before.get('_account_id') == after.get('_account_id'):
-		previous.update((t, i) for t, i, _ in before.get('_checkin_credits', ()))
-	receipts = after['_checkin_credits']
-	# Silence alone isn't proof of a duplicate: a successful check-in may post later.
-	# Today's earlier receipt or two wallet readings can confirm a zero increment.
-	if not any(t >= started for t, _, _ in receipts):
-		run_day = datetime.fromtimestamp(started).date()
-		if not any(datetime.fromtimestamp(t).date() == run_day for t, _, _ in receipts):
+
+	def total(wallet):
+		return Decimal(str(wallet['quota'])) + Decimal(str(wallet['used_quota']))
+
+	return total(after) - total(before)
+
+
+def checkin_credit(before, after, started, *, confirm_unchanged=False):
+	"""Price this attempt from its receipt, or corroborate zero on a fresh, independent wallet read."""
+	before = before or {}
+	if not after or not after.get('_account_id') or after.get('_ledger_coverage', started) >= started:
+		return None
+	user = after['_account_id']
+	if before.get('_account_id') not in (None, user):
+		return None
+	same_user = before.get('_account_id') == user
+	previous = {(t, i) for t, i, _ in before.get('_checkin_credits', ())} if same_user else set()
+	new = [(t, value) for t, i, value in after['_checkin_credits'] if t >= started and (t, i) not in previous]
+	if new:
+		# With two check-ins in the same window we cannot assign either receipt to this invocation.
+		if len(new) != 1:
 			return None
-	if any(t == started and (t, i) not in previous for t, i, _ in receipts):
-		known_before = before and before.get('_account_id') == after.get('_account_id') and before.get('_ledger_coverage', started) < started
-		if not known_before:
+		stamp, value = new[0]
+		if stamp > int(time.time()):
 			return None
-	return round(sum(value for t, i, value in receipts if t >= started and (t, i) not in previous), 2)
+		if stamp == started and not (same_user and before.get('_ledger_coverage', started) < started):
+			return None
+		return value
+	if (confirm_unchanged and after.get('_last_adjustment', started) < started and after.get('_live_balance')
+		and wallet_change(before, after) == 0):
+		return Decimal(0)
+	return None

@@ -15,6 +15,15 @@ def _money(value: float) -> str:
 	return f'${value:.2f}'
 
 
+def reward_amount(value, *, compact=False) -> str:
+	"""Keep the precision of the receipt, including credits smaller than a cent."""
+	whole, fraction = f'{value:.6f}'.split('.')
+	fraction = fraction.rstrip('0')
+	if not compact:
+		fraction = fraction.ljust(2, '0')
+	return f'{whole}.{fraction}' if fraction else whole
+
+
 def format_daily_notification(
 	account_details: list[dict], *, success_count: int, total_count: int, execution_time: datetime | str,
 ) -> tuple[str, list[dict]]:
@@ -42,8 +51,10 @@ def format_daily_notification(
 			balance = _money(quota) if quota is not None else '余额获取失败'
 			line = f'{mark} {name}  {balance}'
 			if (reward := row.get('check_in_reward')) is not None:
-				amount = f'{reward:+.2f}'.rstrip('0').rstrip('.')
-				line += ' ' * max(0, balance_width - cell_len(balance)) + f'  （本次签到{amount}）'
+				label = f'本次签到+{reward_amount(reward, compact=True)}'
+			else:
+				label = '本次奖励待核实'
+			line += ' ' * max(0, balance_width - cell_len(balance)) + f'  （{label}）'
 		lines.append(line.replace('```', '``\u200b`'))
 		if command := row.get('action_command'):
 			commands.append(command)
@@ -84,10 +95,10 @@ def _account_line(
 		elif not failed:
 			parts.append('无历史记录')
 	if not failed and detail.get('check_in_reward') is not None:
-		parts.append(f'本次签到 +${detail["check_in_reward"]:.2f}')
+		parts.append(f'本次签到 +${reward_amount(detail["check_in_reward"])}')
 		if detail.get('earlier_credit') is not None:
 			parts.append(f'今日已到账 +${detail["earlier_credit"]:.2f}')
-	elif not failed and detail.get('success') is True and quota is not None:
+	elif not failed and detail.get('success') is True:
 		parts.append('本次奖励待核实')
 	return f'{mark} {name}  ' + ' · '.join(parts)
 
