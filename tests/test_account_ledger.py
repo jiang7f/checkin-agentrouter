@@ -114,7 +114,7 @@ async def test_balance_and_post_oauth_use_the_ledger_without_saving_a_derived_wa
 	monkeypatch.setattr(checkin, 'make_http_client_kwargs', lambda *a, **k: {'transport':httpx.MockTransport(handle)})
 	assert await checkin.show_balances('chosen') == 0
 	report = capsys.readouterr().out
-	assert '余额 $35.12' in report and '流水核算' in report and '本次签到' not in report
+	assert '余额 $35.12' in report and '流水核算' not in report and '本次签到' not in report
 	login = checkin.BrowserLoginResult({'session':'scoped'}, '17', balance_error=BLOCKED)
 	result = await checkin.query_post_login_balance(account, 'chosen', provider, login)
 	assert result['quota'] == pytest.approx(35.123456)

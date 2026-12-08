@@ -1928,8 +1928,7 @@ async def show_balances(selected: str | None = None) -> int:
 	details = []
 	for (name, account), result in zip(entries, results, strict=True):
 		if user_info_has_balance(result):
-			details.append({'name': name, 'after_quota': result['quota'], 'used_quota': result['used_quota'],
-				'balance_source': result.get('balance_source')})
+			details.append({'name': name, 'after_quota': result['quota'], 'used_quota': result['used_quota']})
 		else:
 			details.append({'name': name, 'last_reading': result.get('last_reading'),
 				**describe_balance_issue(result, account, name)})
@@ -1981,8 +1980,6 @@ async def process_account_for_main(
 			current_used = user_info_after['used_quota']
 			account_detail['after_quota'] = current_quota
 			current_balance = {'quota': current_quota, 'used': current_used}
-
-			account_detail['balance_source'] = user_info_after.get('balance_source')
 
 		if success and user_info_after:
 			credit = user_info_after.get('_run_credit')
@@ -2211,11 +2208,10 @@ async def main(*, send_notifications: bool = True):
 	if not send_notifications:
 		print('飞书 · 本次未启用通知')
 	elif should_send_notification(need_notify=need_notify, balance_changed=balance_changed):
-		notification = format_daily_notification(
+		title, elements = format_daily_notification(
 			daily_notification_details, success_count=success_count, total_count=total_count, execution_time=reported_at,
 		)
-		title, body = notification.split('\n', 1)
-		notification_failed = notify.push_message(title, body, msg_type='text') is False
+		notification_failed = notify.push_message(title, elements) is False
 	else:
 		print('飞书 · 余额未变，已跳过通知')
 

@@ -2,12 +2,27 @@
 
 from datetime import datetime
 
+from rich.cells import cell_len
+
 from utils.balance_history import format_reading
+
+
+def feishu_text(content: str, *, align: str = 'left') -> dict:
+	return {'tag': 'div', 'text': {'tag': 'plain_text', 'content': content, 'text_align': align}}
+
+
+def _column(weight: int, content: str, *, align: str = 'left') -> dict:
+	elements = [feishu_text(content, align=align)] if content else []
+	return {'tag': 'column', 'width': 'weighted', 'weight': weight, 'elements': elements}
+
+
+def _money(value: float) -> str:
+	return f'${value:.2f}'
 
 
 def format_daily_notification(
 	account_details: list[dict], *, success_count: int, total_count: int, execution_time: datetime | str,
-) -> str:
+) -> tuple[str, list[dict]]:
 	when = datetime.fromisoformat(execution_time) if isinstance(execution_time, str) else execution_time
 	if success_count == total_count:
 		title = '每日签到成功'
@@ -15,31 +30,34 @@ def format_daily_notification(
 		title = '每日签到未全部完成'
 	else:
 		title = '每日签到失败'
-	lines = [title, f'时间: {when:%Y-%m-%d %H:%M:%S}', f'结果: {success_count}/{total_count}', '', '余额：']
-	name_width = max((len(row['name']) for row in account_details), default=0)
+	elements = [feishu_text(f'时间: {when:%Y-%m-%d %H:%M:%S}\n结果: {success_count}/{total_count}\n\n余额：')]
 	for row in account_details:
-		name = row['name'].ljust(name_width)
+		name = row['name']
 		if not row['success']:
-			lines.append(f'❌ {name}  {row.get("failure_hint") or "签到失败"}')
+			columns = [_column(2, f'❌ {name}'), _column(5, row.get('failure_hint') or '签到失败')]
 		else:
 			quota = row.get('after_quota')
 			mark = '✅' if quota is not None else '⚠️'
-			balance = f'${quota:.2f}' if quota is not None else '余额未取得'
-			line = f'{mark} {name}  {balance}'
+			balance = _money(quota) if quota is not None else '余额未取得'
 			reward = row.get('check_in_reward')
 			if reward is not None:
 				amount = f'{reward:+.2f}'.rstrip('0').rstrip('.')
-				line += f'  （本次签到{amount}）'
-			elif quota is not None:
-				line += '  （本次奖励待核实）'
-			lines.append(line)
+				reward_text = f'（本次签到{amount}）'
+			else:
+				reward_text = '（本次奖励待核实）' if quota is not None else ''
+			columns = [_column(2, f'{mark} {name}'), _column(2, balance, align='right'), _column(3, reward_text)]
+		elements.append({'tag': 'column_set', 'flex_mode': 'none', 'horizontal_spacing': 'small', 'columns': columns})
 		if command := row.get('action_command'):
-			lines.append(f'   {command}')
-	return '\n'.join(lines)
+			elements.append(feishu_text(command))
+	return title, elements
 
 
-def _account_line(detail: dict, reported_at: datetime, shared_hint: str | None, mixed_checkins: bool) -> str:
+def _account_line(
+	detail: dict, reported_at: datetime, shared_hint: str | None, mixed_checkins: bool,
+	*, name_width: int, balance_width: int, used_width: int,
+) -> str:
 	name = detail['name']
+	name += ' ' * (name_width - cell_len(name))
 	quota = detail.get('after_quota')
 	failed = detail.get('success') is False
 	mark = '❌' if failed else ('⚠️' if quota is None else '✅')
@@ -52,9 +70,9 @@ def _account_line(detail: dict, reported_at: datetime, shared_hint: str | None, 
 		parts.append('已签到')
 
 	if quota is not None:
-		parts.append(f'余额 ${quota:.2f}')
-		if detail.get('used_quota') is not None:
-			parts.append(f'已用 ${detail["used_quota"]:.2f}')
+		parts.append(f'余额 {_money(quota).rjust(balance_width)}')
+		if (used := detail.get('used_quota')) is not None:
+			parts.append(f'已用 {_money(used).rjust(used_width)}')
 	else:
 		if not failed and not shared_hint:
 			parts.append(detail.get('balance_hint') or '实时余额未取得')
@@ -87,11 +105,17 @@ def format_account_report(details: list[dict], *, reported_at: datetime, checkin
 	else:
 		shared_hint = None
 	mixed = checkins is not None and 0 < checkins[0] < total
-	lines.extend(_account_line(row, reported_at, shared_hint, mixed) for row in details)
-	ledger_names = [row['name'] for row in details if row.get('balance_source') == 'ledger']
-	if ledger_names:
-		who = '以上余额' if len(ledger_names) == len(details) else '、'.join(ledger_names) + ' 的余额'
-		lines.append(f'{who}按上次钱包余额和此后的官网流水核算。')
+	name_width = max((cell_len(row['name']) for row in details), default=0)
+
+	def money_width(key: str) -> int:
+		return max((len(_money(row[key])) for row in details if row.get(key) is not None), default=0)
+
+	balance_width = money_width('after_quota')
+	used_width = money_width('used_quota')
+	for row in details:
+		lines.append(_account_line(
+			row, reported_at, shared_hint, mixed, name_width=name_width, balance_width=balance_width, used_width=used_width,
+		))
 	commands = dict.fromkeys(row['action_command'] for row in details if row.get('action_command'))
 	if commands:
 		lines.extend(['', '按账号运行', *commands])

@@ -3,6 +3,8 @@ from typing import Any, Literal
 
 import httpx
 
+from utils.report import feishu_text
+
 
 class NotificationKit:
 	def __init__(self):
@@ -37,20 +39,20 @@ class NotificationKit:
 
 		return response
 
-	def send_feishu(self, title: str, content: str):
+	def send_feishu(self, title: str, content: str | list[dict]):
 		if not self.feishu_webhook:
 			raise ValueError('FEISHU_WEBHOOK not configured')
 
 		data = {
 			'msg_type': 'interactive',
 			'card': {
-				'elements': [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': content}}],
+				'elements': [feishu_text(content)] if isinstance(content, str) else content,
 				'header': {'template': 'blue', 'title': {'content': title, 'tag': 'plain_text'}},
 			},
 		}
 		self._post_json('Feishu', self.feishu_webhook, data)
 
-	def push_message(self, title: str, content: str, msg_type: Literal['text'] = 'text'):
+	def push_message(self, title: str, content: str | list[dict], msg_type: Literal['text'] = 'text'):
 		if not self.feishu_webhook:
 			print('飞书 · 未配置通知')
 			return None
