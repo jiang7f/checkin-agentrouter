@@ -38,11 +38,11 @@ async def test_main_processes_accounts_concurrently(monkeypatch):
 
 	assert exc_info.value.code == 0
 	assert max_active > 1
-	[(title, (summary, balances))] = messages
-	assert title == '每日签到成功'
-	assert summary['text']['content'].splitlines()[1:] == ['结果: 3/3']
-	assert balances['text']['content'].splitlines() == [
-		'✅ one', '当前余额：$125.00 (本次签到+25)',
-		'✅ two', '当前余额：$125.00 (本次签到+25)',
-		'✅ three', '当前余额：$125.00 (本次签到+25)',
+	[(title, (body,))] = messages
+	assert title == 'AgentRouter Check-in'
+	assert body['content'].splitlines()[2:] == [
+		'结果: 3/3', '', '余额：', '```text',
+		'✅ one    $125.00  （本次签到+25）',
+		'✅ two    $125.00  （本次签到+25）',
+		'✅ three  $125.00  （本次签到+25）', '```',
 	]

@@ -8,9 +8,12 @@ import checkin
 from utils.config import AccountConfig
 
 
-def account_text(element):
-	assert element['text']['tag'] == 'plain_text'
-	return element['text']['content']
+def account_lines(element):
+	assert element['tag'] == 'markdown'
+	_, block = element['content'].split('\n```text\n')
+	rows, closing = block.rsplit('\n', 1)
+	assert closing == '```'
+	return rows.splitlines()
 
 
 def test_feishu_matches_daily_template_with_current_run_rewards():
@@ -21,12 +24,12 @@ def test_feishu_matches_daily_template_with_current_run_rewards():
 	title, elements = checkin.format_daily_notification(
 		details, success_count=2, total_count=2, execution_time='2026-11-11 12:12:14-05:00',
 	)
-	meta, table = elements
-	assert title == '每日签到成功'
-	assert meta['text']['content'] == '时间: 2026-11-11 12:12:14\n结果: 2/2'
-	assert account_text(table) == (
-		'✅ jiang7f\n当前余额：$452.74 (本次签到+25)\n'
-		'✅ llj\n当前余额：$1605.38 (本次签到+0)'
+	[body] = elements
+	assert title == 'AgentRouter Check-in'
+	assert body['content'] == (
+		'每日签到成功\n时间: 2026-11-11 12:12:14\n结果: 2/2\n\n余额：\n```text\n'
+		'✅ jiang7f  $452.74   （本次签到+25）\n'
+		'✅ llj      $1605.38  （本次签到+0）\n```'
 	)
 
 
@@ -46,19 +49,19 @@ def test_format_daily_notification_marks_success_even_when_balance_missing():
 		{'name': 'profile_backup', 'success': True, 'after_quota': None, 'check_in_reward': None},
 	]
 
-	title, (meta, row) = checkin.format_daily_notification(
+	_, (row,) = checkin.format_daily_notification(
 		details,
 		success_count=1,
 		total_count=1,
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert title == '每日签到成功' and '结果: 1/1' in meta['text']['content']
-	assert account_text(row) == '⚠️ profile_backup\n当前余额：未取得'
+	assert row['content'].startswith('每日签到成功\n') and '结果: 1/1' in row['content']
+	assert account_lines(row) == ['⚠️ profile_backup  余额获取失败']
 
 
 def test_feishu_keeps_verified_fractional_reward_even_if_balance_is_missing_and_includes_relogin_for_failure():
-	title, (meta, table, command) = checkin.format_daily_notification(
+	_, (table, command) = checkin.format_daily_notification(
 		[
 			{'name': 'normal', 'success': True, 'after_quota': None, 'check_in_reward': 1.25},
 			{'name': '中', 'success': False, 'failure_hint': '需要重新登录', 'action_command': 'checkin-agentrouter add 中'},
@@ -67,13 +70,13 @@ def test_feishu_keeps_verified_fractional_reward_even_if_balance_is_missing_and_
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert title == '每日签到未全部完成' and '结果: 1/2' in meta['text']['content']
-	assert account_text(table) == '⚠️ normal\n当前余额：未取得 (本次签到+1.25)\n❌ 中\n需要重新登录'
+	assert table['content'].startswith('每日签到未全部完成\n') and '结果: 1/2' in table['content']
+	assert account_lines(table) == ['⚠️ normal  余额获取失败  （本次签到+1.25）', '❌ 中      获取失败  （需要重新登录）']
 	assert command['text']['content'] == 'checkin-agentrouter add 中'
 
 
 def test_format_daily_notification_omits_reward_when_no_previous_session():
-	_, (_, row) = checkin.format_daily_notification(
+	_, (row,) = checkin.format_daily_notification(
 		[
 			{'name': 'first', 'success': True, 'after_quota': 31.8, 'check_in_reward': None},
 		],
@@ -82,7 +85,7 @@ def test_format_daily_notification_omits_reward_when_no_previous_session():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert account_text(row) == '✅ first\n当前余额：$31.80 (本次奖励待核实)'
+	assert account_lines(row) == ['✅ first  $31.80']
 
 
 def test_should_send_notification_when_always_notify_enabled(monkeypatch):

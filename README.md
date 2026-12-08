@@ -268,10 +268,9 @@ FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-your-to
 时间: 2026-11-11 12:12:14
 结果: 2/2
 
-✅ main
-当前余额：$56.80 (本次签到+25)
-✅ backup
-当前余额：$75.20 (本次签到+0)
+余额：
+✅ main    $56.80  （本次签到+25）
+✅ backup  $75.20  （本次签到+0）
 ```
 
 默认在以下情况发送通知：
