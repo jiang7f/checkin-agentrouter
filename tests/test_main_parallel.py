@@ -30,10 +30,19 @@ async def test_main_processes_accounts_concurrently(monkeypatch):
 	monkeypatch.setattr(checkin, 'check_in_account_with_retries', fake_check_in_account_with_retries)
 	monkeypatch.setattr(checkin, 'load_balance_hash', lambda: 'old')
 	monkeypatch.setattr(checkin, 'save_balance_hash', lambda balance_hash: None)
-	monkeypatch.setattr(checkin.notify, 'push_message', lambda title, content, msg_type='text': None)
+	messages = []
+	monkeypatch.setattr(checkin.notify, 'push_message', lambda title, content, **kwargs: messages.append((title, content)))
 
 	with pytest.raises(SystemExit) as exc_info:
 		await checkin.main()
 
 	assert exc_info.value.code == 0
 	assert max_active > 1
+	[(title, body)] = messages
+	assert title == '每日签到成功'
+	assert body.splitlines()[1:] == [
+		'结果: 3/3', '', '余额：',
+		'✅ one    $125.00  （本次签到+25）',
+		'✅ two    $125.00  （本次签到+25）',
+		'✅ three  $125.00  （本次签到+25）',
+	]

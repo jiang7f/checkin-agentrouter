@@ -1,8 +1,41 @@
-"""签到、独立余额查询和飞书共用的纯文本汇总。"""
+"""签到和余额的终端汇总、飞书通知。"""
 
 from datetime import datetime
 
 from utils.balance_history import format_reading
+
+
+def format_daily_notification(
+	account_details: list[dict], *, success_count: int, total_count: int, execution_time: datetime | str,
+) -> str:
+	when = datetime.fromisoformat(execution_time) if isinstance(execution_time, str) else execution_time
+	if success_count == total_count:
+		title = '每日签到成功'
+	elif success_count:
+		title = '每日签到未全部完成'
+	else:
+		title = '每日签到失败'
+	lines = [title, f'时间: {when:%Y-%m-%d %H:%M:%S}', f'结果: {success_count}/{total_count}', '', '余额：']
+	name_width = max((len(row['name']) for row in account_details), default=0)
+	for row in account_details:
+		name = row['name'].ljust(name_width)
+		if not row['success']:
+			lines.append(f'❌ {name}  {row.get("failure_hint") or "签到失败"}')
+		else:
+			quota = row.get('after_quota')
+			mark = '✅' if quota is not None else '⚠️'
+			balance = f'${quota:.2f}' if quota is not None else '余额未取得'
+			line = f'{mark} {name}  {balance}'
+			reward = row.get('check_in_reward')
+			if reward is not None:
+				amount = f'{reward:+.2f}'.rstrip('0').rstrip('.')
+				line += f'  （本次签到{amount}）'
+			elif quota is not None:
+				line += '  （本次奖励待核实）'
+			lines.append(line)
+		if command := row.get('action_command'):
+			lines.append(f'   {command}')
+	return '\n'.join(lines)
 
 
 def _account_line(detail: dict, reported_at: datetime, shared_hint: str | None, mixed_checkins: bool) -> str:

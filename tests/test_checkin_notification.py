@@ -1,3 +1,4 @@
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
@@ -10,40 +11,19 @@ def line_containing(content: str, text: str) -> str:
 	return next(line for line in content.splitlines() if text in line)
 
 
-def test_format_daily_notification_shows_check_in_rewards_without_usage():
+def test_feishu_matches_daily_template_with_current_run_rewards():
 	details = [
-		{'name': 'profile_main', 'success': True, 'after_quota': 6.8, 'check_in_reward': 0},
-		{'name': 'profile_backup', 'success': True, 'after_quota': 25.2, 'check_in_reward': 25},
-		{
-			'name': 'zx',
-			'success': False,
-			'after_quota': None,
-			'check_in_reward': None,
-			'failure_hint': '需要重新登录', 'action_command': 'checkin-agentrouter add zx',
-		},
+		{'name': 'jiang7f', 'success': True, 'after_quota': 452.74, 'check_in_reward': 25, 'balance_source': 'ledger'},
+		{'name': 'llj', 'success': True, 'after_quota': 605.38, 'check_in_reward': 0, 'earlier_credit': 25, 'used_quota': 200},
 	]
-
 	content = checkin.format_daily_notification(
-		details,
-		success_count=2,
-		total_count=3,
-		execution_time='2026-07-08 16:25:11',
+		details, success_count=2, total_count=2, execution_time='2026-11-11 12:12:14-05:00',
 	)
-
-	assert content.splitlines()[0] == 'AgentRouter · 签到成功 2/3 · 余额 2/3'
-	assert '```' not in content
-	assert line_containing(content, 'profile_main').startswith('✅ profile_main')
-	assert '$6.80' in line_containing(content, 'profile_main')
-	assert '本次签到 +$0.00' in line_containing(content, 'profile_main')
-	assert line_containing(content, 'profile_backup').startswith('✅ profile_backup')
-	assert '$25.20' in line_containing(content, 'profile_backup')
-	assert '本次签到 +$25.00' in line_containing(content, 'profile_backup')
-	assert line_containing(content, 'zx').startswith('❌ zx')
-	assert '签到失败' in line_containing(content, 'zx')
-	assert 'checkin-agentrouter add zx' in content.splitlines()
-	assert '累计消耗' not in content
-	assert '已用' not in content
-	assert 'Used' not in content
+	assert content.splitlines() == [
+		'每日签到成功', '时间: 2026-11-11 12:12:14', '结果: 2/2', '', '余额：',
+		'✅ jiang7f  $452.74  （本次签到+25）',
+		'✅ llj      $605.38  （本次签到+0）',
+	]
 
 
 def test_format_daily_notification_marks_success_even_when_balance_missing():
@@ -58,25 +38,25 @@ def test_format_daily_notification_marks_success_even_when_balance_missing():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert '签到成功 1/1 · 余额 0/1' in content
+	assert content.startswith('每日签到成功\n') and '结果: 1/1' in content
 	assert line_containing(content, 'profile_backup').startswith('⚠️ profile_backup')
-	assert '实时余额未取得 · 无历史记录' in line_containing(content, 'profile_backup')
+	assert '余额未取得' in line_containing(content, 'profile_backup')
 	assert '（' not in line_containing(content, 'profile_backup')
 
 
-def test_format_daily_notification_does_not_label_reward_as_duplicate():
+def test_feishu_keeps_verified_fractional_reward_even_if_balance_is_missing_and_includes_relogin_for_failure():
 	content = checkin.format_daily_notification(
 		[
-			{'name': 'normal', 'success': True, 'after_quota': 31.8, 'check_in_reward': 25},
+			{'name': 'normal', 'success': True, 'after_quota': None, 'check_in_reward': 1.25},
+			{'name': 'zx', 'success': False, 'failure_hint': '需要重新登录', 'action_command': 'checkin-agentrouter add zx'},
 		],
-		success_count=1,
-		total_count=1,
+		success_count=1, total_count=2,
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	normal_line = line_containing(content, 'normal')
-	assert '本次签到 +$25.00' in normal_line
-	assert '重复签到+0' not in normal_line
+	assert content.startswith('每日签到未全部完成\n') and '结果: 1/2' in content
+	assert '⚠️ normal  余额未取得  （本次签到+1.25）' in content
+	assert content.splitlines()[-2:] == ['❌ zx      需要重新登录', '   checkin-agentrouter add zx']
 
 
 def test_format_daily_notification_omits_reward_when_no_previous_session():
@@ -114,7 +94,7 @@ def test_blocked_wallets_share_one_explanation_and_keep_each_reading_timestamp()
 		rows.append({'name': name, 'success': True, 'check_in_reward': None,
 			'last_reading': {'quota': amount, 'observed_at': stamp},
 			**checkin.describe_balance_issue({'verification_required': True}, account, name)})
-	report = checkin.format_daily_notification(rows, success_count=2, total_count=2, execution_time='2026-12-08 08:00:00-05:00')
+	report = checkin.format_account_report(rows, checkins=(2, 2), reported_at=datetime.fromisoformat('2026-12-08 08:00:00-05:00'))
 	assert report.splitlines()[0].endswith('签到成功 2/2 · 余额 0/2')
 	assert report.count('官网钱包需要网页验证') == 1
 	assert '⚠️ a  上次核实 $0.00（07:26:22）' in report

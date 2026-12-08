@@ -394,7 +394,7 @@ from utils.profiles import (
 )
 from utils.proxy import get_playwright_proxy, get_proxy_server
 from utils.rate_limit import CheckinDeferred, cooldowns, note_limit, remaining_limit, retry_after_seconds
-from utils.report import format_account_report
+from utils.report import format_account_report, format_daily_notification
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 LAST_SESSIONS_FILE = 'last_sessions.json'
@@ -1522,19 +1522,6 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 		return False
 
 
-def format_daily_notification(
-	account_details: list[dict],
-	*,
-	success_count: int,
-	total_count: int,
-	execution_time: datetime | str,
-) -> str:
-	return format_account_report(
-		account_details, checkins=(success_count, total_count),
-		reported_at=datetime.fromisoformat(execution_time) if isinstance(execution_time, str) else execution_time,
-	)
-
-
 def should_send_notification(*, need_notify: bool, balance_changed: bool) -> bool:
 	"""判断是否需要发送通知。"""
 	always_notify = os.getenv('ALWAYS_NOTIFY', '').strip().lower() in {'1', 'true', 'yes', 'on'}
@@ -2190,10 +2177,8 @@ async def main(*, send_notifications: bool = True):
 
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
 	balance_changed = current_balance_hash is not None and current_balance_hash != last_balance_hash
-	content = format_daily_notification(
-		daily_notification_details, success_count=success_count, total_count=total_count,
-		execution_time=datetime.now().astimezone(),
-	)
+	reported_at = datetime.now().astimezone()
+	content = format_account_report(daily_notification_details, reported_at=reported_at, checkins=(success_count, total_count))
 	if is_debug_enabled() and (screenshot_paths := take_pending_screenshots()):
 		run_id = os.getenv('GITHUB_RUN_ID', '').strip()
 		repo = os.getenv('GITHUB_REPOSITORY', '').strip()
@@ -2205,7 +2190,11 @@ async def main(*, send_notifications: bool = True):
 	if not send_notifications:
 		print('飞书 · 本次未启用通知')
 	elif should_send_notification(need_notify=need_notify, balance_changed=balance_changed):
-		notification_failed = notify.push_message(NOTIFICATION_TITLE, content, msg_type='text') is False
+		notification = format_daily_notification(
+			daily_notification_details, success_count=success_count, total_count=total_count, execution_time=reported_at,
+		)
+		title, body = notification.split('\n', 1)
+		notification_failed = notify.push_message(title, body, msg_type='text') is False
 	else:
 		print('飞书 · 余额未变，已跳过通知')
 
