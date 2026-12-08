@@ -8,11 +8,9 @@ import checkin
 from utils.config import AccountConfig
 
 
-def account_lines(element):
-	assert element['tag'] == 'markdown'
-	opening, *rows, closing = element['content'].splitlines()
-	assert (opening, closing) == ('```text', '```')
-	return rows
+def account_text(element):
+	assert element['text']['tag'] == 'plain_text'
+	return element['text']['content']
 
 
 def test_feishu_matches_daily_template_with_current_run_rewards():
@@ -25,11 +23,11 @@ def test_feishu_matches_daily_template_with_current_run_rewards():
 	)
 	meta, table = elements
 	assert title == '每日签到成功'
-	assert meta['text']['content'] == '时间: 2026-11-11 12:12:14\n结果: 2/2\n\n余额：'
-	assert account_lines(table) == [
-		'✅ jiang7f  $452.74 (本次+25)',
-		'✅ llj      $1605.38 (本次+0)',
-	]
+	assert meta['text']['content'] == '时间: 2026-11-11 12:12:14\n结果: 2/2'
+	assert account_text(table) == (
+		'✅ jiang7f\n当前余额：$452.74 (本次签到+25)\n'
+		'✅ llj\n当前余额：$1605.38 (本次签到+0)'
+	)
 
 
 def test_terminal_aligns_wide_names_balances_and_rewards():
@@ -56,7 +54,7 @@ def test_format_daily_notification_marks_success_even_when_balance_missing():
 	)
 
 	assert title == '每日签到成功' and '结果: 1/1' in meta['text']['content']
-	assert account_lines(row) == ['⚠️ profile_backup  余额未取得']
+	assert account_text(row) == '⚠️ profile_backup\n当前余额：未取得'
 
 
 def test_feishu_keeps_verified_fractional_reward_even_if_balance_is_missing_and_includes_relogin_for_failure():
@@ -70,7 +68,7 @@ def test_feishu_keeps_verified_fractional_reward_even_if_balance_is_missing_and_
 	)
 
 	assert title == '每日签到未全部完成' and '结果: 1/2' in meta['text']['content']
-	assert account_lines(table) == ['⚠️ normal  余额未取得 (本次+1.25)', '❌ 中      需要重新登录']
+	assert account_text(table) == '⚠️ normal\n当前余额：未取得 (本次签到+1.25)\n❌ 中\n需要重新登录'
 	assert command['text']['content'] == 'checkin-agentrouter add 中'
 
 
@@ -84,7 +82,7 @@ def test_format_daily_notification_omits_reward_when_no_previous_session():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert account_lines(row) == ['✅ first  $31.80 (本次奖励待核实)']
+	assert account_text(row) == '✅ first\n当前余额：$31.80 (本次奖励待核实)'
 
 
 def test_should_send_notification_when_always_notify_enabled(monkeypatch):

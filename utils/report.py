@@ -25,34 +25,29 @@ def format_daily_notification(
 		title = '每日签到未全部完成'
 	else:
 		title = '每日签到失败'
-	elements = [feishu_text(f'时间: {when:%Y-%m-%d %H:%M:%S}\n结果: {success_count}/{total_count}\n\n余额：')]
-	name_width = max((cell_len(row['name']) for row in account_details), default=0)
-	lines = []
+	elements = [feishu_text(f'时间: {when:%Y-%m-%d %H:%M:%S}\n结果: {success_count}/{total_count}')]
+	accounts = []
 	commands = []
 	for row in account_details:
-		name = row['name']
-		name += ' ' * (name_width - cell_len(name))
+		name = ' '.join(row['name'].splitlines())
 		if not row['success']:
-			lines.append(f'❌ {name}  {row.get("failure_hint") or "签到失败"}')
+			mark = '❌'
+			detail = ' '.join((row.get('failure_hint') or '签到失败').splitlines())
 		else:
 			quota = row.get('after_quota')
 			mark = '✅' if quota is not None else '⚠️'
-			balance = _money(quota) if quota is not None else '余额未取得'
+			detail = '当前余额：' + (_money(quota) if quota is not None else '未取得')
 			reward = row.get('check_in_reward')
 			if reward is not None:
 				amount = f'{reward:+.2f}'.rstrip('0').rstrip('.')
-				reward_text = f'(本次{amount})'
-			else:
-				reward_text = '(本次奖励待核实)' if quota is not None else ''
-			line = f'{mark} {name}  {balance}'
-			lines.append(f'{line} {reward_text}' if reward_text else line)
+				detail += f' (本次签到{amount})'
+			elif quota is not None:
+				detail += ' (本次奖励待核实)'
+		accounts.append(f'{mark} {name}\n{detail}')
 		if command := row.get('action_command'):
 			commands.append(command)
-	if lines:
-		# A single preformatted block keeps all account rows compact on desktop and mobile.
-		body = '\n'.join(' '.join(line.splitlines()) for line in lines)
-		body = body.replace('```', '``\u200b`')
-		elements.append({'tag': 'markdown', 'content': f'```text\n{body}\n```', 'text_align': 'left'})
+	if accounts:
+		elements.append(feishu_text('\n'.join(accounts)))
 	elements.extend(feishu_text(command) for command in dict.fromkeys(commands))
 	return title, elements
 
