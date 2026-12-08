@@ -761,7 +761,7 @@ def _profile_action_hint(status: str, profile_name: str) -> str | None:
 	return None
 
 
-def _capture_authorized_user(context, binding_page, provider_config, *, live_balances, balance_ready, interactive) -> asyncio.Future:
+def _capture_authorized_user(context, binding_page, provider_config, *, balances, balance_ready, interactive) -> asyncio.Future:
 	"""Require a successful provider callback and an identity from the same provider."""
 	future = asyncio.get_running_loop().create_future()
 	origin = urlparse(provider_config.domain)
@@ -777,12 +777,23 @@ def _capture_authorized_user(context, binding_page, provider_config, *, live_bal
 			return
 		if response.status == 429 and path in ('/api/oauth/state', callback, provider_config.login_path, user_info):
 			message = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
+			if path == user_info and future.done() and isinstance(future.result(), dict):
+				balances.setdefault(str(future.result()['id']), {'success': False, 'error': message, 'retryable': False})
+				balance_ready.set()
 			if not future.done() and (path != user_info or callback_confirmed):
 				future.set_result(CheckinDeferred(message))
 			return
 		if path not in (callback, user_info) or (path == user_info and not callback_confirmed):
 			return
 		if response.request.method != 'GET':
+			return
+		if path == user_info and future.done():
+			if isinstance(identity := future.result(), dict):
+				user = str(identity['id'])
+				result = await read_wallet_response(response, user, provider_config)
+				if user_info_has_balance(result) or (result.get('retryable') is False and user not in balances):
+					balances[user] = result
+					balance_ready.set()
 			return
 		try:
 			payload = await response.json()
@@ -807,9 +818,8 @@ def _capture_authorized_user(context, binding_page, provider_config, *, live_bal
 		if path == user_info:
 			balance = parse_live_balance(payload, str(user_id))
 			if balance is not None:
-				live_balances[str(user_id)] = balance
-				if future.done() and isinstance(future.result(), dict) and str(future.result()['id']) == str(user_id):
-					balance_ready.set()
+				balances[str(user_id)] = balance
+				balance_ready.set()
 		if not future.done():
 			future.set_result({'id': user_id})
 
@@ -952,10 +962,10 @@ async def perform_github_browser_login(
 		page = await context.new_page()
 		async with fresh_provider_session(context, page, provider_config):
 			await prepare_browser_page(page)
-			live_balances = {}
+			balances = {}
 			balance_ready = asyncio.Event()
 			identity = _capture_authorized_user(
-				context, page, provider_config, live_balances=live_balances, balance_ready=balance_ready, interactive=interactive
+				context, page, provider_config, balances=balances, balance_ready=balance_ready, interactive=interactive
 			)
 			await page.goto(provider_config.domain + provider_config.login_path,
 				wait_until='domcontentloaded', timeout=min(timeout_ms, 60_000))
@@ -976,16 +986,25 @@ async def perform_github_browser_login(
 				raise CheckinDeferred('官网已确认身份，但未建立登录会话。')
 			# Let the app finish its redirect and persist the authenticated dashboard identity.
 			# Only the dashboard response, never the callback's placeholder quota, supplies a balance.
-			if user not in live_balances:
+			if user not in balances:
 				try:
-					await asyncio.wait_for(balance_ready.wait(), min(0.5 if interactive else 2.5, timeout_ms / 1000))
+					await asyncio.wait_for(balance_ready.wait(), min(0.5, timeout_ms / 1000))
 				except TimeoutError:
 					pass
+			balance = balances.get(user)
+			if balance is None and not interactive and provider_name == DEFAULT_PROFILE_PROVIDER:
+				# The landing page need not request a balance. The wallet does, using this same signed-in session.
+				balance = await read_wallet_in_context(context, provider_config, user)
+				# A delayed dashboard response can arrive while the wallet is opening.
+				if user_info_has_balance(balances.get(user)):
+					balance = balances[user]
+			live_balance = balance if user_info_has_balance(balance) else None
 			cookies = {} if interactive else {
 				c['name']: c['value'] for c in await context.cookies(provider_config.domain) if c['name'] == 'session'
 			}
 			print(f'[SUCCESS] {account_name}: AgentRouter 已确认本次 OAuth 身份')
-			return BrowserLoginResult(cookies=cookies, api_user=user, user_profile=profile, live_balance=live_balances.get(user))
+			return BrowserLoginResult(cookies=cookies, api_user=user, user_profile=profile, live_balance=live_balance,
+				balance_error=balance if balance and not live_balance and balance.get('retryable') is False else None)
 	except CheckinDeferred as exc:
 		if not interactive:
 			raise
@@ -1158,6 +1177,7 @@ def print_usage() -> None:
 	print(f'  {CLI_COMMAND}                 Run daily check-in (option: --no-notify)')
 	print(f'  {CLI_COMMAND} add <name>      Add or verify one account with its GitHub profile')
 	print(f'  {CLI_COMMAND} balance [name] Read live balances without running check-in')
+	print(f'  {CLI_COMMAND} balance <name> --verify  Open this account’s wallet for manual verification')
 	print(f'  {CLI_COMMAND} list            List configured and saved browser profiles')
 	print(f'  {CLI_COMMAND} delete <name>   Delete a saved browser profile')
 
@@ -1165,8 +1185,17 @@ def print_usage() -> None:
 def balance_document_error(text: str) -> dict:
 	page = text[:32768].lower()
 	if any(tag in page for tag in ('acw_sc__v2', 'challenge-platform', 'cf-chl-', 'aliyuncaptcha', 'human verification')):
-		return {'success': False, 'error': '官网余额接口要求网页验证，实时余额暂不可用', 'retryable': False}
+		return {'success': False, 'error': '官网余额接口要求网页验证，实时余额暂不可用', 'retryable': False, 'verification_required': True}
 	return {'success': False, 'error': '余额接口返回网页', 'use_dashboard': True}
+
+
+def balance_error_message(result: dict, name: str, *, offer_verification: bool = False) -> str:
+	message = result.get('error', '余额不可用')
+	if offer_verification and result.get('verification_required'):
+		return f'{message}。可运行 {CLI_COMMAND} balance {name} --verify'
+	if offer_verification and result.get('login_required'):
+		return f'{message}。请运行 {CLI_COMMAND} add {name}'
+	return message
 
 
 def get_user_info(client, headers, user_info_url: str, api_user: str | None = None):
@@ -1176,6 +1205,10 @@ def get_user_info(client, headers, user_info_url: str, api_user: str | None = No
 		if response.status_code == 429:
 			seconds = retry_after_seconds(response.headers.get('retry-after'))
 			return {'success': False, 'error': f'余额接口 HTTP 429，请至少等待 {seconds} 秒', 'retry_after': seconds, 'retryable': False}
+		if response.status_code == 403:
+			block = balance_document_error(response.text)
+			if block.get('verification_required'):
+				return block
 		if response.status_code != 200:
 			return {
 				'success': False, 'error': f'余额接口 HTTP {response.status_code}',
@@ -1193,7 +1226,7 @@ def get_user_info(client, headers, user_info_url: str, api_user: str | None = No
 			return {'success': False, 'error': '余额字段无效或返回的账号不匹配', 'retryable': False}
 		return balance
 	except httpx.HTTPError as exc:
-		return {'success': False, 'error': f'余额接口连接失败（{type(exc).__name__}）'}
+		return {'success': False, 'error': f'余额接口连接失败（{type(exc).__name__}）', 'use_dashboard': True, 'retryable': True}
 
 
 def parse_live_balance(payload: object, api_user: str | None) -> dict | None:
@@ -1219,8 +1252,93 @@ def parse_live_balance(payload: object, api_user: str | None) -> dict | None:
 	}
 
 
-async def read_saved_dashboard_balance(account_name, provider_config, profile_name, api_user):
-	"""Observe the normal dashboard's own reply in this account's saved profile."""
+async def read_wallet_response(response, api_user, provider_config):
+	if response.status == 429:
+		message = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
+		return {'success': False, 'error': message, 'retryable': False}
+	if response.status != 200:
+		if response.status == 403:
+			try:
+				block = balance_document_error(await response.text())
+				if block.get('verification_required'):
+					return block
+			except Exception:
+				pass
+		return {'success': False, 'error': f'钱包余额未确认（HTTP {response.status}）',
+			'login_required': response.status == 401, 'retryable': response.status >= 500}
+	try:
+		payload = await response.json()
+	except Exception:
+		try:
+			return {**balance_document_error(await response.text()), 'retryable': False}
+		except Exception:
+			return {'success': False, 'error': '钱包余额响应无法读取'}
+	return parse_live_balance(payload, api_user) or {
+		'success': False, 'error': '钱包未返回与绑定账号匹配的余额', 'retryable': False}
+
+
+async def read_wallet_in_context(context, provider_config, api_user, *, interactive=False):
+	"""Open the account's read-only wallet and listen to the request the site makes itself."""
+	page = None
+	finished = asyncio.get_running_loop().create_future()
+	user_url = provider_config.domain + provider_config.user_info_path
+	login_url = urlparse(provider_config.domain + provider_config.login_path)
+	verification_shown = False
+
+	def closed(*_):
+		if not finished.done():
+			finished.set_result({'success': False, 'error': '钱包窗口已关闭，未取得实时余额', 'retryable': False})
+
+	def navigated(frame):
+		target = urlparse(frame.url)
+		if frame == page.main_frame and (target.scheme, target.netloc, target.path.rstrip('/')) == (
+			login_url.scheme, login_url.netloc, login_url.path.rstrip('/')
+		) and not finished.done():
+			finished.set_result({'success': False, 'error': '控制台已返回登录页，当前会话无法读取余额',
+				'login_required': True, 'retryable': False})
+
+	async def received(response):
+		nonlocal verification_shown
+		if not finished.done() and is_user_info_response(response, user_url):
+			result = await read_wallet_response(response, api_user, provider_config)
+			if interactive and result.get('verification_required'):
+				if not verification_shown:
+					verification_shown = True
+					print('[钱包] 请在当前窗口按官网提示验证，然后刷新钱包。关闭窗口可取消。')
+					print(f'[钱包] 若只看到占位金额且没有验证提示，可在同一标签页打开 {user_url} 查看官网响应，再后退回钱包刷新。')
+				return
+			if (interactive and response.request.resource_type == 'document' and response.status != 429
+				and not user_info_has_balance(result)):
+				return  # The verification page can redirect before the wallet has a fresh reading.
+			if not finished.done():
+				finished.set_result(result)
+
+	try:
+		page = await context.new_page()
+		page.on('response', received)
+		page.on('framenavigated', navigated)
+		page.once('close', closed)
+		path = '/console/topup' if provider_config.name == DEFAULT_PROFILE_PROVIDER else '/console'
+		navigation = await page.goto(provider_config.domain + path, wait_until='domcontentloaded', timeout=12_000)
+		if navigation is not None and navigation.status >= 400:
+			problem = await read_wallet_response(navigation, api_user, provider_config)
+			if not (interactive and problem.get('verification_required')):
+				return problem
+		return await asyncio.wait_for(finished, timeout=300 if interactive else 8)
+	except TimeoutError:
+		return {'success': False, 'error': '钱包在等待时间内未返回实时余额'}
+	except Exception as exc:
+		return {'success': False, 'error': f'控制台余额未返回（{type(exc).__name__}）'}
+	finally:
+		finished.cancel()
+		if page is not None and not page.is_closed():
+			try:
+				await page.close()
+			except Exception:
+				pass  # The owning browser context may already have closed.
+
+
+async def read_saved_dashboard_balance(account_name, provider_config, profile_name, api_user, *, interactive=False):
 	settings = load_browser_login_settings(
 		account_name, provider_config.name, persist_profile=True, browser_profile=profile_name
 	)
@@ -1228,45 +1346,10 @@ async def read_saved_dashboard_balance(account_name, provider_config, profile_na
 		return {'success': False, 'error': '未找到已保存的账号窗口', 'retryable': False}
 	context = None
 	try:
-		context = await launch_login_context(replace(settings, headless=True, humanize=False), use_proxy=provider_config.use_proxy)
-		page = await context.new_page()
-		user_url = f'{provider_config.domain}{provider_config.user_info_path}'
-		finished = asyncio.get_running_loop().create_future()
-		login_url = urlparse(provider_config.domain + provider_config.login_path)
-
-		def navigated(frame):
-			target = urlparse(frame.url)
-			if frame == page.main_frame and (target.scheme, target.netloc, target.path.rstrip('/')) == (
-				login_url.scheme, login_url.netloc, login_url.path.rstrip('/')
-			) and not finished.done():
-				finished.set_result({'success': False, 'error': '控制台已返回登录页，当前会话无法读取余额', 'retryable': False})
-
-		async def received(response):
-			if finished.done() or not is_user_info_response(response, user_url):
-				return
-			result = {'success': False, 'error': f'控制台余额未确认（HTTP {response.status}）', 'retryable': response.status >= 500}
-			if response.status == 429:
-				result['error'] = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
-			elif response.status == 200:
-				try:
-					result = parse_live_balance(await response.json(), api_user) or result
-				except Exception:
-					try:
-						result = {**balance_document_error(await response.text()), 'retryable': False}
-					except Exception:
-						result['error'] = '官网余额响应无法读取'
-			if not finished.done():
-				finished.set_result(result)
-
-		page.on('response', received)
-		page.on('framenavigated', navigated)
-		navigation = await page.goto(f'{provider_config.domain}/console', wait_until='domcontentloaded', timeout=12_000)
-		if navigation is not None and navigation.status == 429:
-			message = note_limit(provider_config.domain, retry_after_seconds(navigation.headers.get('retry-after')))
-			return {'success': False, 'error': message, 'retryable': False}
-		result = await asyncio.wait_for(finished, timeout=8)
+		context = await launch_login_context(replace(settings, headless=not interactive, humanize=False), use_proxy=provider_config.use_proxy)
+		result = await read_wallet_in_context(context, provider_config, api_user, interactive=interactive)
 		if user_info_has_balance(result):
-			print(f'[INFO] {account_name}: 已从该账号的控制台核实余额')
+			print(f'[INFO] {account_name}: 已从该账号的钱包核实余额')
 		return result
 	except Exception as exc:
 		return {'success': False, 'error': f'控制台余额未返回（{type(exc).__name__}）'}
@@ -1280,6 +1363,18 @@ async def query_session_user_info(account, account_name, provider_config, cookie
 		return {'success': False, 'error': limit, 'retryable': False}
 	if not api_user:
 		return {'success': False, 'error': '缺少账号身份，无法核实余额', 'retryable': False}
+	profile = account.browser_profile or account_name
+	wallet_login_problem = None
+	has_wallet = (provider_config.name == DEFAULT_PROFILE_PROVIDER and account.uses_github_browser()
+		and is_profile_dir_verified(get_profile_root() / provider_config.name / profile))
+	if has_wallet:
+		result = await read_saved_dashboard_balance(account_name, provider_config, profile, api_user)
+		if user_info_has_balance(result):
+			balance_history.remember(provider_config.domain, api_user, result)
+			return result
+		if not cookies or (result.get('retryable') is False and not result.get('login_required')):
+			return result
+		wallet_login_problem = result if result.get('login_required') else None
 	if cookies:
 		result = await asyncio.to_thread(
 			run_user_info_request, cookies, account, account_name, provider_config,
@@ -1287,11 +1382,13 @@ async def query_session_user_info(account, account_name, provider_config, cookie
 		)
 		if result and result.get('retry_after'):
 			result['error'] = note_limit(provider_config.domain, result['retry_after'])
-		if not result or not result.get('use_dashboard') or not account.uses_github_browser():
+		if wallet_login_problem and result and result.get('use_dashboard') and result.get('retryable') is not True:
+			return wallet_login_problem
+		if has_wallet or not result or not result.get('use_dashboard') or not account.uses_github_browser():
 			balance_history.remember(provider_config.domain, api_user, result)
 			return result
 		print(f'[INFO] {account_name}: {result["error"]}，读取已绑定账号的控制台')
-	result = await read_saved_dashboard_balance(account_name, provider_config, account.browser_profile or account_name, api_user)
+	result = await read_saved_dashboard_balance(account_name, provider_config, profile, api_user)
 	balance_history.remember(provider_config.domain, api_user, result)
 	return result
 
@@ -1301,7 +1398,6 @@ def make_request_headers(provider_config, account: AccountConfig, api_user_overr
 		'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36',
 		'Accept': 'application/json, text/plain, */*',
 		'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-		'Accept-Encoding': 'gzip, deflate, br, zstd',
 		'Referer': provider_config.domain,
 		'Origin': provider_config.domain,
 		'Connection': 'keep-alive',
@@ -1432,6 +1528,7 @@ def format_daily_notification(
 		'每日签到成功' if success_count == total_count else '每日签到未全部完成',
 		f'时间: {execution_time}',
 		f'结果: {success_count}/{total_count}',
+		f'实时余额: {sum(detail.get("after_quota") is not None for detail in account_details)}/{total_count}',
 		'',
 		'余额：',
 		'```text',
@@ -1451,6 +1548,7 @@ def format_daily_notification(
 			lines.append(f'{status} {name.ljust(max_name_length)}  {quota_text}{hint_text}')
 			continue
 		if quota is None:
+			status = '⚠️'
 			prior = detail.get('last_reading')
 			quota_text = detail.get('balance_hint', '余额获取失败') + (' · ' + balance_history.format_reading(prior) if prior else '')
 		else:
@@ -1585,6 +1683,8 @@ async def query_post_login_balance(
 			balance_history.remember(provider_config.domain, login_result.api_user, login_result.live_balance)
 		print(f'[INFO] {account_name}: 已从本次登录的控制台核实余额')
 		return login_result.live_balance
+	if login_result.balance_error:
+		return login_result.balance_error
 	session_cookie = login_result.cookies.get('session')
 	if not session_cookie:
 		print(f'[WARN] {account_name}: Check-in succeeded but new session cookie is unavailable')
@@ -1798,7 +1898,7 @@ async def check_in_account_with_retries(
 	return last_result
 
 
-async def show_balances(selected: str | None = None) -> int:
+async def show_balances(selected: str | None = None, *, interactive: bool = False) -> int:
 	"""Read fresh balances using the saved identities, independently of daily OAuth."""
 	accounts = load_all_accounts() or []
 	config = AppConfig.load_from_env()
@@ -1808,6 +1908,9 @@ async def show_balances(selected: str | None = None) -> int:
 	if not entries:
 		print('[FAILED] 未找到指定账号，请用 list 查看已配置的名称。')
 		return 1
+	if interactive and (selected is None or len(entries) != 1):
+		print('[FAILED] 请指定一个已绑定的账号来验证钱包。')
+		return 2
 	slots = asyncio.Semaphore(min(get_checkin_concurrency(), 3))
 
 	async def read(name, account):
@@ -1826,9 +1929,18 @@ async def show_balances(selected: str | None = None) -> int:
 			if not cookies and not account.uses_github_browser():
 				return name, {'error': '没有可用的登录会话'}
 			try:
-				result = await query_session_user_info(account, name, provider, cookies, str(user)) or {'error': '余额接口未返回数据'}
+				if interactive:
+					if not account.uses_github_browser():
+						return name, {'error': '该账号没有已绑定的钱包窗口'}
+					print(f'[钱包] 打开 {name} 的官网钱包。官网确认余额后会自动关闭。')
+					result = await read_saved_dashboard_balance(name, provider, account.browser_profile or name, str(user), interactive=True)
+					balance_history.remember(provider.domain, user, result)
+				else:
+					result = await query_session_user_info(account, name, provider, cookies, str(user)) or {'error': '余额接口未返回数据'}
 				if not user_info_has_balance(result):
 					result['last_reading'] = balance_history.last_reading(provider.domain, user)
+					offer_hint = account.uses_github_browser() and (not interactive or result.get('login_required'))
+					result['error'] = balance_error_message(result, name, offer_verification=bool(offer_hint))
 				return name, result
 			except Exception as exc:
 				return name, {'error': f'读取失败（{type(exc).__name__}）', 'last_reading': balance_history.last_reading(provider.domain, user)}
@@ -1869,7 +1981,7 @@ async def process_account_for_main(
 		if success and not user_info_has_balance(user_info_after):
 			need_notify = True
 			if user_info_after and user_info_after.get('error'):
-				account_detail['balance_hint'] = user_info_after['error']
+				account_detail['balance_hint'] = balance_error_message(user_info_after, account_name, offer_verification=account.uses_github_browser())
 
 		if not success:
 			need_notify = True
@@ -2172,6 +2284,11 @@ def run_main():
 			return
 
 		command = args[0]
+		if command == 'balance' and len(args) == 3 and args[2] == '--verify':
+			sys.exit(asyncio.run(show_balances(args[1], interactive=True)))
+		if args == ['balance', '--verify']:
+			print(f'请指定一个账号：{CLI_COMMAND} balance <name> --verify')
+			sys.exit(2)
 		if command == 'balance' and len(args) in (1, 2):
 			configure_macos_background_browser()
 			sys.exit(asyncio.run(show_balances(args[1] if len(args) == 2 else None)))

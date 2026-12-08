@@ -158,6 +158,7 @@ class BrowserLoginResult:
 	api_user: str | None = None
 	user_profile: dict | None = None
 	live_balance: dict | None = None
+	balance_error: dict | None = None
 
 
 @dataclass(frozen=True)

@@ -123,6 +123,7 @@ checkin-agentrouter
 checkin-agentrouter add <name>
 checkin-agentrouter list
 checkin-agentrouter balance [name]
+checkin-agentrouter balance <name> --verify
 checkin-agentrouter delete <name>
 ```
 
@@ -265,11 +266,12 @@ FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-your-to
 每日签到成功
 时间: 2026-07-12 10:00:32
 结果: 3/3
+实时余额: 2/3
 
 余额：
 ✅ main    $56.80  （本次签到+25）
 ✅ backup  $75.20  （本次签到+0）
-✅ spare   余额获取失败
+⚠️ spare   余额获取失败
 ```
 
 默认在以下情况发送通知：
@@ -328,7 +330,9 @@ checkin-agentrouter add <name>
 
 ### 显示签到成功，但余额获取失败
 
-可以随时运行 `checkin-agentrouter balance` 查询全部账号，或运行 `checkin-agentrouter balance main` 查询指定账号。查询只读，也不发送通知。若会话请求返回网页，脚本检查已绑定账号的控制台。官网有时对余额请求返回 HTTP 200 的验证网页，控制台可能同时显示占位的 $0.00。此时命令提示实时余额不可用，并注明上次核实金额和时间（如有）。只读查询以非零退出码表示仍有账号未读到实时余额。
+运行 `checkin-agentrouter balance` 查询全部账号，或用 `checkin-agentrouter balance main` 单查一个账号。已绑定的账号直接从官网钱包 `/console/topup` 读取，使用账号自己的登录会话。签到后优先使用刚登录时官网发回的余额，首页未请求余额时再打开同一会话的钱包。实时余额必须与绑定账号的身份匹配。
+
+若官网要求网页验证，可运行 `checkin-agentrouter balance main --verify`。这会打开 main 已绑定的钱包供你操作。按官网提示验证并刷新钱包，收到实时余额后窗口会自动关闭。也可以随时关闭窗口取消。若官网持续返回验证网页，脚本只显示最近一次核实的金额和时间。终端和飞书汇总会分别显示签到数和实时余额数。
 
 需要只在终端查看完整签到结果时，运行 `checkin-agentrouter --no-notify`。
 

@@ -87,7 +87,7 @@ async def test_check_in_account_uses_github_browser_before_cookie_auth(monkeypat
 	assert calls['check_in']['use_proxy'] is True
 
 
-@pytest.mark.parametrize('flow', ['popup', 'same_page', 'no_receipt', 'wrong_user', 'limited'])
+@pytest.mark.parametrize('flow', ['popup', 'same_page', 'wallet', 'wallet_blocked', 'no_receipt', 'wrong_user', 'limited'])
 async def test_scheduled_auth_requires_official_receipt_and_matching_account(monkeypatch, tmp_path, flow):
 	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
 	settings = BrowserLoginSettings(True, False, 300, tmp_path, None, True, 'chosen')
@@ -117,7 +117,8 @@ async def test_scheduled_auth_requires_official_receipt_and_matching_account(mon
 				popup.once.call_args.args[1]()
 			if flow != 'no_receipt':
 				await emit(provider.github_auth_path, {'success': True, 'data': {'id': 17 if flow == 'wrong_user' else 42}})
-				await emit(provider.user_info_path, self_data)
+				if flow not in ('wallet', 'wallet_blocked'):
+					await emit(provider.user_info_path, self_data)
 		return True
 	monkeypatch.setattr(checkin, 'fresh_provider_session', lambda *args: nullcontext())
 	monkeypatch.setattr(checkin, 'prepare_browser_page', AsyncMock())
@@ -125,13 +126,29 @@ async def test_scheduled_auth_requires_official_receipt_and_matching_account(mon
 	monkeypatch.setattr(checkin, 'click_github_login_entry', AsyncMock(side_effect=entry))
 	monkeypatch.setattr(checkin, 'read_profile_marker', lambda *a, **kw: {'api_user': '42'})
 	monkeypatch.setattr(checkin, 'wait_for_session_cookie', AsyncMock(return_value=True))
+	wallet_result = (checkin.balance_document_error('human verification') if flow == 'wallet_blocked'
+		else checkin.parse_live_balance(self_data, '42'))
+	wallet = AsyncMock(return_value=wallet_result)
+	monkeypatch.setattr(checkin, 'read_wallet_in_context', wallet)
 	if flow in ('no_receipt', 'wrong_user', 'limited'):
 		expected = {'no_receipt':'未收到', 'wrong_user':'不同的账号', 'limited':'429'}[flow]
 		with pytest.raises(checkin.CheckinDeferred, match=expected):
 			await checkin.perform_github_browser_login('chosen', provider, 'agentrouter', settings)
 	else:
 		result = await checkin.perform_github_browser_login('chosen', provider, 'agentrouter', settings)
-		assert result.api_user == '42' and result.live_balance['quota'] == 0
+		assert result.api_user == '42'
+		if flow == 'wallet_blocked':
+			assert result.balance_error == wallet_result and result.live_balance is None
+			query = AsyncMock()
+			monkeypatch.setattr(checkin, 'query_session_user_info', query)
+			assert await checkin.query_post_login_balance(None, 'chosen', provider, result) == wallet_result
+			query.assert_not_awaited()
+		else:
+			assert result.live_balance['quota'] == 0
+	if flow in ('wallet', 'wallet_blocked'):
+		wallet.assert_awaited_once_with(context, provider, '42')
+	else:
+		wallet.assert_not_awaited()
 	assert [c.args[0] for c in page.goto.await_args_list] == [provider.domain+'/login']
 	context.close.assert_awaited_once()
 

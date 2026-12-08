@@ -58,7 +58,8 @@ def test_format_daily_notification_marks_success_even_when_balance_missing():
 	)
 
 	assert '结果: 1/1' in content
-	assert line_containing(content, 'profile_backup').startswith('✅ profile_backup')
+	assert '实时余额: 0/1' in content
+	assert line_containing(content, 'profile_backup').startswith('⚠️ profile_backup')
 	assert '余额获取失败' in line_containing(content, 'profile_backup')
 	assert '（' not in line_containing(content, 'profile_backup')
 
