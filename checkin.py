@@ -262,7 +262,7 @@ def _format_progress_result(result: dict) -> str:
 	quota = detail.get('after_quota')
 	reward = detail.get('check_in_reward')
 	if quota is None:
-		return '已签到 · 余额未取得'
+		return f'已签到 · 本次签到 +${reward:.2f}' if reward is not None else '已签到 · 余额未取得'
 	parts.append(f'余额 ${quota:.2f}')
 	if reward is not None:
 		parts.append(f'(+${reward:.2f})')
@@ -358,7 +358,7 @@ from dotenv import load_dotenv
 
 load_dotenv(Path.cwd() / '.env')
 
-from utils import balance_history
+from utils import account_ledger, balance_history
 from utils.browser import (
 	BrowserLoginResult,
 	click_github_login_entry,
@@ -446,7 +446,8 @@ def calculate_check_in_reward(user_info_before: dict | None, user_info_after: di
 	after_total = _total_user_info(user_info_after)
 	if before_total is None or after_total is None:
 		return None
-	return round(max(after_total - before_total, 0), 2)
+	increment = round(after_total - before_total, 2)
+	return max(0.0, increment) if increment >= 0 else None
 
 
 def get_profile_root() -> Path:
@@ -1172,6 +1173,8 @@ async def run_profile_add(provider_name: str, profile_name: str) -> int:
 		json.dumps(marker, ensure_ascii=False, separators=(',', ':')),
 		profile_root=get_profile_root(),
 	)
+	if result.live_balance:
+		balance_history.remember(provider_config.domain, result.api_user, result.live_balance)
 	if provider_name == DEFAULT_PROFILE_PROVIDER:
 		add_agentrouter_profile_name_to_env_file(profile_name)
 	print(f'✅ {profile_name}  AgentRouter 授权已确认，账号已保存')
@@ -1181,8 +1184,7 @@ async def run_profile_add(provider_name: str, profile_name: str) -> int:
 def print_usage() -> None:
 	print('AgentRouter 命令')
 	print(f'  {CLI_COMMAND} [--no-notify]           执行每日签到')
-	print(f'  {CLI_COMMAND} balance [名称]         只查实时余额')
-	print(f'  {CLI_COMMAND} balance <名称> --verify  打开这个账号的钱包进行验证')
+	print(f'  {CLI_COMMAND} balance [名称]         查询账号余额')
 	print(f'  {CLI_COMMAND} add <名称>             添加账号或重新授权')
 	print(f'  {CLI_COMMAND} list                   查看本地账号')
 	print(f'  {CLI_COMMAND} delete <名称>          删除本地账号资料')
@@ -1195,12 +1197,9 @@ def balance_document_error(text: str) -> dict:
 	return {'success': False, 'error': '余额接口返回网页', 'use_dashboard': True}
 
 
-def describe_balance_issue(result: dict, account: AccountConfig, name: str, *, interactive: bool = False) -> dict:
+def describe_balance_issue(result: dict, account: AccountConfig, name: str) -> dict:
 	if result.get('verification_required'):
-		fields = {'balance_hint': '官网钱包需要网页验证'}
-		if account.uses_github_browser() and not interactive:
-			fields['action_command'] = f'{CLI_COMMAND} balance {quote(name)} --verify'
-		return fields
+		return {'balance_hint': '官网钱包需要网页验证，流水未能核实余额'}
 	if result.get('login_required'):
 		fields = {'balance_hint': '钱包需要重新登录'}
 		if account.uses_github_browser():
@@ -1256,10 +1255,10 @@ def parse_live_balance(payload: object, api_user: str | None) -> dict | None:
 		return None
 	if not all(math.isfinite(value) and value >= 0 for value in (quota, used_quota)):
 		return None
-	quota, used_quota = round(quota, 2), round(used_quota, 2)
 	return {
 		'success': True, 'quota': quota, 'used_quota': used_quota, '_live_balance': True,
-		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+		'_account_id': str(api_user), '_wallet_exact': True, '_wallet_at': datetime.now().astimezone(),
+		'display': f'余额 ${quota:.2f} · 已用 ${used_quota:.2f}',
 	}
 
 
@@ -1288,13 +1287,12 @@ async def read_wallet_response(response, api_user, provider_config):
 		'success': False, 'error': '钱包未返回与绑定账号匹配的余额', 'retryable': False}
 
 
-async def read_wallet_in_context(context, provider_config, api_user, *, interactive=False):
+async def read_wallet_in_context(context, provider_config, api_user):
 	"""Open the account's read-only wallet and listen to the request the site makes itself."""
 	page = None
 	finished = asyncio.get_running_loop().create_future()
 	user_url = provider_config.domain + provider_config.user_info_path
 	login_url = urlparse(provider_config.domain + provider_config.login_path)
-	verification_shown = False
 
 	def closed(*_):
 		if not finished.done():
@@ -1309,18 +1307,8 @@ async def read_wallet_in_context(context, provider_config, api_user, *, interact
 				'login_required': True, 'retryable': False})
 
 	async def received(response):
-		nonlocal verification_shown
 		if not finished.done() and is_user_info_response(response, user_url):
 			result = await read_wallet_response(response, api_user, provider_config)
-			if interactive and result.get('verification_required'):
-				if not verification_shown:
-					verification_shown = True
-					print('[钱包] 请在当前窗口按官网提示验证，然后刷新钱包。关闭窗口可取消。')
-					print(f'[钱包] 若只看到占位金额且没有验证提示，可在同一标签页打开 {user_url} 查看官网响应，再后退回钱包刷新。')
-				return
-			if (interactive and response.request.resource_type == 'document' and response.status != 429
-				and not user_info_has_balance(result)):
-				return  # The verification page can redirect before the wallet has a fresh reading.
 			if not finished.done():
 				finished.set_result(result)
 
@@ -1332,12 +1320,10 @@ async def read_wallet_in_context(context, provider_config, api_user, *, interact
 		path = '/console/topup' if provider_config.name == DEFAULT_PROFILE_PROVIDER else '/console'
 		navigation = await page.goto(provider_config.domain + path, wait_until='domcontentloaded', timeout=12_000)
 		if navigation is not None and navigation.status >= 400:
-			problem = await read_wallet_response(navigation, api_user, provider_config)
-			if not (interactive and problem.get('verification_required')):
-				return problem
-		return await asyncio.wait_for(finished, timeout=300 if interactive else 8)
+			return await read_wallet_response(navigation, api_user, provider_config)
+		return await asyncio.wait_for(finished, timeout=8)
 	except TimeoutError:
-		return {'success': False, 'error': '钱包在等待时间内未返回实时余额'}
+		return {'success': False, 'error': '钱包在等待时间内未返回实时余额', 'retryable': True}
 	except Exception as exc:
 		return {'success': False, 'error': f'控制台余额未返回（{type(exc).__name__}）'}
 	finally:
@@ -1349,7 +1335,7 @@ async def read_wallet_in_context(context, provider_config, api_user, *, interact
 				pass  # The owning browser context may already have closed.
 
 
-async def read_saved_dashboard_balance(account_name, provider_config, profile_name, api_user, *, interactive=False):
+async def read_saved_dashboard_balance(account_name, provider_config, profile_name, api_user):
 	settings = load_browser_login_settings(
 		account_name, provider_config.name, persist_profile=True, browser_profile=profile_name
 	)
@@ -1357,8 +1343,8 @@ async def read_saved_dashboard_balance(account_name, provider_config, profile_na
 		return {'success': False, 'error': '未找到已保存的账号窗口', 'retryable': False}
 	context = None
 	try:
-		context = await launch_login_context(replace(settings, headless=not interactive, humanize=False), use_proxy=provider_config.use_proxy)
-		result = await read_wallet_in_context(context, provider_config, api_user, interactive=interactive)
+		context = await launch_login_context(replace(settings, headless=True, humanize=False), use_proxy=provider_config.use_proxy)
+		result = await read_wallet_in_context(context, provider_config, api_user)
 		if user_info_has_balance(result):
 			debug_print(f'[INFO] {account_name}: 已从该账号的钱包核实余额')
 		return result
@@ -1369,7 +1355,7 @@ async def read_saved_dashboard_balance(account_name, provider_config, profile_na
 			await context.close()
 
 
-async def query_session_user_info(account, account_name, provider_config, cookies, api_user):
+async def _read_session_wallet(account, account_name, provider_config, cookies, api_user):
 	if limit := remaining_limit(provider_config.domain):
 		return {'success': False, 'error': limit, 'retryable': False}
 	if not api_user:
@@ -1381,7 +1367,6 @@ async def query_session_user_info(account, account_name, provider_config, cookie
 	if has_wallet:
 		result = await read_saved_dashboard_balance(account_name, provider_config, profile, api_user)
 		if user_info_has_balance(result):
-			balance_history.remember(provider_config.domain, api_user, result)
 			return result
 		if not cookies or (result.get('retryable') is False and not result.get('login_required')):
 			return result
@@ -1396,12 +1381,40 @@ async def query_session_user_info(account, account_name, provider_config, cookie
 		if wallet_login_problem and result and result.get('use_dashboard') and result.get('retryable') is not True:
 			return wallet_login_problem
 		if has_wallet or not result or not result.get('use_dashboard') or not account.uses_github_browser():
-			balance_history.remember(provider_config.domain, api_user, result)
 			return result
 		print(f'[INFO] {account_name}: {result["error"]}，读取已绑定账号的控制台')
 	result = await read_saved_dashboard_balance(account_name, provider_config, profile, api_user)
-	balance_history.remember(provider_config.domain, api_user, result)
 	return result
+
+
+def _read_account_ledger(account, account_name, provider, cookies, user, wallet, *, include_receipts):
+	try:
+		with httpx.Client(**make_http_client_kwargs(account_name, use_proxy=provider.use_proxy)) as client:
+			client.cookies.update(cookies)
+			return account_ledger.read_account_ledger(client, provider.domain, make_request_headers(provider, account, user),
+				user, wallet, balance_history.last_reading(provider.domain, user), include_receipts=include_receipts)
+	except (ValueError, httpx.HTTPError):
+		return wallet
+
+
+async def query_session_user_info(account, account_name, provider_config, cookies, api_user, *, wallet=None, include_receipts=False):
+	"""Shared reader for standalone balances and both sides of an OAuth check-in."""
+	if wallet is None:
+		wallet = await _read_session_wallet(account, account_name, provider_config, cookies, api_user)
+	if not wallet:
+		return wallet
+	if wallet.get('_live_balance'):
+		balance_history.remember(provider_config.domain, api_user, wallet)
+	if (provider_config.name == DEFAULT_PROFILE_PROVIDER and cookies and str(api_user).isdecimal()
+		and (wallet.get('verification_required') or wallet.get('retryable') is True
+			or (include_receipts and wallet.get('_live_balance')))
+		and not remaining_limit(provider_config.domain)):
+		result = await asyncio.to_thread(_read_account_ledger, account, account_name, provider_config, cookies, api_user, wallet,
+			include_receipts=include_receipts)
+		if result.get('retry_after'):
+			result['error'] = note_limit(provider_config.domain, result['retry_after'])
+		return result
+	return wallet
 
 
 def make_request_headers(provider_config, account: AccountConfig, api_user_override: str | None = None) -> dict:
@@ -1583,11 +1596,11 @@ async def query_previous_session_balance(
 		for attempt in range(1, max_attempt_count + 1):
 			_set_account_step(1, f'查询签到前余额 {attempt}/{max_attempt_count}')
 			user_info_before = await query_session_user_info(
-				account, account_name, provider_config, previous_session.get('cookies'), str(expected_user)
+				account, account_name, provider_config, previous_session.get('cookies'), str(expected_user), include_receipts=True
 			)
 			if user_info_before:
 				if user_info_has_balance(user_info_before):
-					print(user_info_before.get('display', f':money: Current balance: ${user_info_before["quota"]}'))
+					print(user_info_before.get('display', f'余额 ${user_info_before["quota"]:.2f}'))
 					return user_info_before
 				error = user_info_before.get('error', '无有效余额')
 				print(
@@ -1595,7 +1608,7 @@ async def query_previous_session_balance(
 					f'({attempt}/{max_attempt_count}): {error}'
 				)
 				if user_info_before.get('retryable') is False:
-					break
+					return user_info_before if '_checkin_credits' in user_info_before else None
 			else:
 				print(
 					f'[WARN] {account_name}: No balance returned for previous session '
@@ -1626,7 +1639,7 @@ def user_info_has_balance(user_info: dict | None) -> bool:
 	except (KeyError, TypeError, ValueError):
 		return False
 	return all(math.isfinite(value) and value >= 0 for value in (quota, used_quota)) and (
-		quota != 0 or used_quota != 0 or user_info.get('_live_balance') is True
+		quota != 0 or used_quota != 0 or user_info.get('_live_balance') is True or user_info.get('_ledger_balance') is True
 	)
 
 
@@ -1639,13 +1652,12 @@ async def query_post_login_balance(
 	max_attempts: int = 3,
 ) -> dict | None:
 	"""OAuth 释放并发槽位后，用新 session 独立重试签到后余额。"""
-	if login_result.live_balance is not None:
-		if provider_config is not None:
-			balance_history.remember(provider_config.domain, login_result.api_user, login_result.live_balance)
-		print(f'[INFO] {account_name}: 已从本次登录的控制台核实余额')
-		return login_result.live_balance
-	if login_result.balance_error:
-		return login_result.balance_error
+	wallet = login_result.live_balance or login_result.balance_error
+	if provider_config is None:
+		return wallet
+	if wallet is not None:
+		return await query_session_user_info(account, account_name, provider_config, login_result.cookies,
+			login_result.api_user, wallet=wallet, include_receipts=True)
 	session_cookie = login_result.cookies.get('session')
 	if not session_cookie:
 		print(f'[WARN] {account_name}: Check-in succeeded but new session cookie is unavailable')
@@ -1657,7 +1669,7 @@ async def query_post_login_balance(
 		for attempt in range(1, max_attempt_count + 1):
 			_set_account_step(3, f'查询签到后余额 {attempt}/{max_attempt_count}')
 			user_info = await query_session_user_info(
-				account, account_name, provider_config, {'session': session_cookie}, login_result.api_user
+				account, account_name, provider_config, {'session': session_cookie}, login_result.api_user, include_receipts=True
 			)
 			if user_info:
 				if user_info_has_balance(user_info):
@@ -1725,11 +1737,13 @@ async def check_in_account(
 
 		oauth_gate = _oauth_gate.get()
 		if oauth_gate is None:
+			started = int(time.time())
 			_set_account_step(2, 'GitHub OAuth 登录')
 			login_result = await login_with_github_browser(account, account_name, provider_config, account.provider)
 		else:
 			_set_account_step(2, '等待 GitHub 登录')
 			async with oauth_gate:
+				started = int(time.time())
 				_set_account_step(2, 'GitHub OAuth 登录')
 				login_result = await login_with_github_browser(account, account_name, provider_config, account.provider)
 		if login_result:
@@ -1743,8 +1757,11 @@ async def check_in_account(
 				provider_config,
 				login_result,
 			)
+			if user_info_after and '_checkin_credits' in user_info_after:
+				credit = account_ledger.checkin_credit(user_info_before, user_info_after, started)
+				user_info_after = {**user_info_after, '_run_credit': credit}
 			if user_info_after and user_info_after.get('success'):
-				print(user_info_after.get('display', f':money: Current balance: ${user_info_after["quota"]}'))
+				print(user_info_after.get('display', f'余额 ${user_info_after["quota"]:.2f}'))
 			print(f'[INFO] {account_name}: Check-in completed automatically (triggered by GitHub OAuth login)')
 			_set_account_step(4, '保存状态')
 			if resolved_api_user:
@@ -1859,7 +1876,7 @@ async def check_in_account_with_retries(
 	return last_result
 
 
-async def show_balances(selected: str | None = None, *, interactive: bool = False) -> int:
+async def show_balances(selected: str | None = None) -> int:
 	"""Read fresh balances using the saved identities, independently of daily OAuth."""
 	accounts = load_all_accounts() or []
 	config = AppConfig.load_from_env()
@@ -1869,9 +1886,6 @@ async def show_balances(selected: str | None = None, *, interactive: bool = Fals
 	if not entries:
 		print('[FAILED] 未找到指定账号，请用 list 查看已配置的名称。')
 		return 1
-	if interactive and (selected is None or len(entries) != 1):
-		print('[FAILED] 请指定一个已绑定的账号来验证钱包。')
-		return 2
 	slots = asyncio.Semaphore(min(get_checkin_concurrency(), 3))
 
 	async def read(name, account):
@@ -1890,14 +1904,7 @@ async def show_balances(selected: str | None = None, *, interactive: bool = Fals
 			if not cookies and not account.uses_github_browser():
 				return {'error': '没有可用的登录会话'}
 			try:
-				if interactive:
-					if not account.uses_github_browser():
-						return {'error': '该账号没有已绑定的钱包窗口'}
-					print(f'[钱包] 打开 {name} 的官网钱包。官网确认余额后会自动关闭。')
-					result = await read_saved_dashboard_balance(name, provider, account.browser_profile or name, str(user), interactive=True)
-					balance_history.remember(provider.domain, user, result)
-				else:
-					result = await query_session_user_info(account, name, provider, cookies, str(user)) or {'error': '余额接口未返回数据'}
+				result = await query_session_user_info(account, name, provider, cookies, str(user)) or {'error': '余额接口未返回数据'}
 				if not user_info_has_balance(result):
 					result['last_reading'] = balance_history.last_reading(provider.domain, user)
 				return result
@@ -1913,10 +1920,11 @@ async def show_balances(selected: str | None = None, *, interactive: bool = Fals
 	details = []
 	for (name, account), result in zip(entries, results, strict=True):
 		if user_info_has_balance(result):
-			details.append({'name': name, 'after_quota': result['quota'], 'used_quota': result['used_quota']})
+			details.append({'name': name, 'after_quota': result['quota'], 'used_quota': result['used_quota'],
+				'balance_source': result.get('balance_source')})
 		else:
 			details.append({'name': name, 'last_reading': result.get('last_reading'),
-				**describe_balance_issue(result, account, name, interactive=interactive)})
+				**describe_balance_issue(result, account, name)})
 	print(format_account_report(details, reported_at=datetime.now().astimezone()))
 	return 0 if all(row.get('after_quota') is not None for row in details) else 1
 
@@ -1966,10 +1974,22 @@ async def process_account_for_main(
 			account_detail['after_quota'] = current_quota
 			current_balance = {'quota': current_quota, 'used': current_used}
 
-			# 签到前余额会在 OAuth 重试前独立查询并固定。连续三次拿不到时保持 None，
-			# 后续签到仍可重试，但通知不显示本次增量。
-			if success and user_info_has_balance(user_info_before):
-				account_detail['check_in_reward'] = calculate_check_in_reward(user_info_before, user_info_after)
+			account_detail['balance_source'] = user_info_after.get('balance_source')
+
+		if success and user_info_after:
+			credit = user_info_after.get('_run_credit')
+			before_id = (user_info_before or {}).get('_account_id')
+			after_id = user_info_after.get('_account_id')
+			same_user = not (before_id and after_id and before_id != after_id)
+			if credit is None and same_user and user_info_has_balance(user_info_before) and user_info_has_balance(user_info_after):
+				credit = calculate_check_in_reward(user_info_before, user_info_after)
+			account_detail['check_in_reward'] = credit
+			today = datetime.now().date()
+			midnight = int(datetime.combine(today, datetime.min.time()).timestamp())
+			receipts = [value for ts, _, value in user_info_after.get('_checkin_credits', ())
+				if datetime.fromtimestamp(ts).date() == today]
+			if receipts and credit == 0 and user_info_after.get('_ledger_coverage', midnight) < midnight:
+				account_detail['earlier_credit'] = sum(receipts)
 
 		if account_detail['after_quota'] is None and account.uses_github_browser():
 			provider = app_config.get_provider(account.provider) if isinstance(app_config, AppConfig) else None
@@ -2209,12 +2229,7 @@ def run_main():
 		if args in (['-h'], ['--help']):
 			print_usage()
 			return
-		if command == 'balance' and len(args) == 3 and args[2] == '--verify':
-			sys.exit(asyncio.run(show_balances(args[1], interactive=True)))
-		if args == ['balance', '--verify']:
-			print(f'请指定一个账号：{CLI_COMMAND} balance <name> --verify')
-			sys.exit(2)
-		if command == 'balance' and len(args) in (1, 2):
+		if command == 'balance' and (len(args) == 1 or (len(args) == 2 and not args[1].startswith('-'))):
 			configure_macos_background_browser()
 			sys.exit(asyncio.run(show_balances(args[1] if len(args) == 2 else None)))
 		if command == 'add' and len(args) == 2:

@@ -10,7 +10,7 @@ English summary: Local AgentRouter daily check-in automation with multi-account 
 - 每个账号独立保存 GitHub 登录状态
 - 官网确认本次 GitHub OAuth 身份后记录签到
 - 签到前、签到后余额分别重试，不因余额查询失败重复 OAuth
-- 使用保存的会话查询余额，也会读取本次 OAuth 后官网控制台返回的余额。只接受账号 ID 匹配的实时数据，支持真实的零余额
+- 使用保存的会话查询余额，也会读取本次 OAuth 后官网控制台返回的余额。核对账号 ID，钱包需要网页验证时用该账号的官网流水核算余额，支持零余额
 - 交互终端使用实时多账号进度条
 - 非交互终端使用普通逐行日志，适合 `launchd` 和日志文件
 - 飞书通知余额、签到增量和失败原因
@@ -105,7 +105,7 @@ uv run python checkin.py add backup
 uv run python checkin.py
 ```
 
-首次运行没有签到前余额，可能只显示当前余额。签到前后都取到实时余额时，汇总才会显示额度增量。
+每次签到会显示最终余额和本次入账的额度。重复签到时，官网流水可同时确认本次新增为零，以及今天早些时候已经到账的奖励。
 
 如果首次运行失败，先看进度停在哪个阶段：
 
@@ -123,7 +123,6 @@ checkin-agentrouter
 checkin-agentrouter add <name>
 checkin-agentrouter list
 checkin-agentrouter balance [name]
-checkin-agentrouter balance <name> --verify
 checkin-agentrouter delete <name>
 ```
 
@@ -151,7 +150,7 @@ export PATH="$HOME/.local/bin:$PATH"
 1. 查询签到前余额，最多 3 次。
 2. 使用官网 GitHub 登录入口，等服务端确认本次授权和账号身份后记录签到。需要人工验证时提示该账号的 `add` 命令。官网返回 HTTP 429 时，同一次运行的账号遵守服务端给出的等待时间。
 3. 查询签到后余额，最多 3 次。余额查询失败不会重新 OAuth。
-4. 两次余额均为实时读数时计算签到前后的额度变化。官网暂时无法提供余额且本机有历史记录时，显示上次核实的金额和时间。
+4. 从本次签到的官网流水确认奖励；没有流水时用签到前后的总额度（余额加已用）核算变化。
 
 ## 并发和优先级
 
@@ -263,15 +262,12 @@ FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-your-to
 通知示例：
 
 ```text
-AgentRouter · 签到成功 3/3 · 实时余额 2/3
+AgentRouter · 签到成功 3/3 · 余额 2/3
 2026-07-12 10:00:32 EDT
 
-✅ main  实时余额 $56.80 · 额度增量 +$25.00
-✅ backup  实时余额 $75.20 · 额度增量 +$0.00
-⚠️ spare  官网钱包需要网页验证 · 上次核实 $31.80（07:26:22）
-
-按账号运行
-checkin-agentrouter balance spare --verify
+✅ main  余额 $56.80 · 本次签到 +$25.00
+✅ backup  余额 $75.20 · 本次签到 +$0.00 · 今日已到账 +$25.00
+⚠️ spare  官网钱包需要网页验证，流水未能核实余额 · 上次核实 $31.80（07:26:22）
 ```
 
 默认在以下情况发送通知：
@@ -330,15 +326,11 @@ checkin-agentrouter add <name>
 
 ### 显示签到成功，但余额获取失败
 
-运行 `checkin-agentrouter balance` 查询全部账号，或用 `checkin-agentrouter balance main` 单查一个账号。已绑定的账号直接从官网钱包 `/console/topup` 读取，使用账号自己的登录会话。签到后优先使用刚登录时官网发回的余额，首页未请求余额时再打开同一会话的钱包。实时余额必须与绑定账号的身份匹配。
+签到自动调用与 `checkin-agentrouter balance [名称]` 相同的钱包和流水查询。先取当前账号的钱包余额；如果钱包返回网页验证，脚本会读取这个账号的官网账户流水，用上次确认的钱包余额加上后续签到入账、减去后续消费。通过流水核算的余额会注明来源。只有在没有起始余额、流水不全、遇到无法核实的调整或发生网络错误时，才可能只显示上次余额和核实时间。
 
-若官网要求网页验证，可运行 `checkin-agentrouter balance main --verify`。这会打开 main 已绑定的钱包供你操作。按官网提示验证并刷新钱包，收到实时余额后窗口会自动关闭。也可以随时关闭窗口取消。若官网持续返回验证网页，脚本只显示最近一次核实的金额和时间。终端和飞书汇总会分别显示签到数和实时余额数。
+签到汇总中的“本次签到”取自本次运行期间新增的官网签到流水。重复签到时，汇总显示本次新增金额和此前已到账的当日奖励。如果官网暂时没有提供流水，则用签到前后两次核实的总额度计算增量。单独运行 `balance` 只查询余额和已用额度。
 
 需要只在终端查看完整签到结果时，运行 `checkin-agentrouter --no-notify`。
-
-### 没有显示“额度增量”
-
-只有签到成功且前后两次余额都取到实时值时才显示额度增量。历史记录只用于查看上次核实的金额。
 
 ### OAuth 很慢或容易失败
 

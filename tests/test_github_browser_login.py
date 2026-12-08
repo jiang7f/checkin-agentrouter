@@ -139,10 +139,10 @@ async def test_scheduled_auth_requires_official_receipt_and_matching_account(mon
 		assert result.api_user == '42'
 		if flow == 'wallet_blocked':
 			assert result.balance_error == wallet_result and result.live_balance is None
-			query = AsyncMock()
+			query = AsyncMock(return_value={'quota': 5, 'success': True})
 			monkeypatch.setattr(checkin, 'query_session_user_info', query)
-			assert await checkin.query_post_login_balance(None, 'chosen', provider, result) == wallet_result
-			query.assert_not_awaited()
+			assert (await checkin.query_post_login_balance(None, 'chosen', provider, result))['quota'] == 5
+			query.assert_awaited_once_with(None, 'chosen', provider, result.cookies, '42', wallet=wallet_result, include_receipts=True)
 		else:
 			assert result.live_balance['quota'] == 0
 	if flow in ('wallet', 'wallet_blocked'):

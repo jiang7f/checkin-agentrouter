@@ -30,14 +30,14 @@ def test_format_daily_notification_shows_check_in_rewards_without_usage():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert content.splitlines()[0] == 'AgentRouter · 签到成功 2/3 · 实时余额 2/3'
+	assert content.splitlines()[0] == 'AgentRouter · 签到成功 2/3 · 余额 2/3'
 	assert '```' not in content
 	assert line_containing(content, 'profile_main').startswith('✅ profile_main')
 	assert '$6.80' in line_containing(content, 'profile_main')
-	assert '额度增量 +$0.00' in line_containing(content, 'profile_main')
+	assert '本次签到 +$0.00' in line_containing(content, 'profile_main')
 	assert line_containing(content, 'profile_backup').startswith('✅ profile_backup')
 	assert '$25.20' in line_containing(content, 'profile_backup')
-	assert '额度增量 +$25.00' in line_containing(content, 'profile_backup')
+	assert '本次签到 +$25.00' in line_containing(content, 'profile_backup')
 	assert line_containing(content, 'zx').startswith('❌ zx')
 	assert '签到失败' in line_containing(content, 'zx')
 	assert 'checkin-agentrouter add zx' in content.splitlines()
@@ -58,7 +58,7 @@ def test_format_daily_notification_marks_success_even_when_balance_missing():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert '签到成功 1/1 · 实时余额 0/1' in content
+	assert '签到成功 1/1 · 余额 0/1' in content
 	assert line_containing(content, 'profile_backup').startswith('⚠️ profile_backup')
 	assert '实时余额未取得 · 无历史记录' in line_containing(content, 'profile_backup')
 	assert '（' not in line_containing(content, 'profile_backup')
@@ -75,7 +75,7 @@ def test_format_daily_notification_does_not_label_reward_as_duplicate():
 	)
 
 	normal_line = line_containing(content, 'normal')
-	assert '额度增量 +$25.00' in normal_line
+	assert '本次签到 +$25.00' in normal_line
 	assert '重复签到+0' not in normal_line
 
 
@@ -92,7 +92,7 @@ def test_format_daily_notification_omits_reward_when_no_previous_session():
 	first_line = line_containing(content, 'first')
 	assert first_line.startswith('✅ first')
 	assert '$31.80' in first_line
-	assert '增量' not in first_line
+	assert '本次奖励待核实' in first_line
 
 
 def test_should_send_notification_when_always_notify_enabled(monkeypatch):
@@ -111,16 +111,16 @@ def test_blocked_wallets_share_one_explanation_and_keep_each_reading_timestamp()
 	rows = []
 	for name, amount, stamp in [('a', 0, '2026-12-08 07:26:22-05:00'), ('b', 45, '2026-12-07 22:10:50-05:00')]:
 		account = AccountConfig(name=name, cookies=None, github_browser=True)
-		rows.append({'name': name, 'success': True, 'check_in_reward': 99,
+		rows.append({'name': name, 'success': True, 'check_in_reward': None,
 			'last_reading': {'quota': amount, 'observed_at': stamp},
 			**checkin.describe_balance_issue({'verification_required': True}, account, name)})
 	report = checkin.format_daily_notification(rows, success_count=2, total_count=2, execution_time='2026-12-08 08:00:00-05:00')
-	assert report.splitlines()[0].endswith('签到成功 2/2 · 实时余额 0/2')
+	assert report.splitlines()[0].endswith('签到成功 2/2 · 余额 0/2')
 	assert report.count('官网钱包需要网页验证') == 1
 	assert '⚠️ a  上次核实 $0.00（07:26:22）' in report
 	assert '⚠️ b  上次核实 $45.00（2026-12-07 22:10:50-05:00）' in report
-	assert report.splitlines()[-2:] == ['checkin-agentrouter balance a --verify', 'checkin-agentrouter balance b --verify']
-	assert '增量' not in report
+	assert '按账号运行' not in report and 'checkin-agentrouter balance' not in report
+	assert '本次签到' not in report
 
 
 @pytest.mark.asyncio
@@ -141,7 +141,7 @@ async def test_unchanged_balance_still_prints_a_terminal_summary(monkeypatch, ca
 		await checkin.main(send_notifications=send_notifications)
 	assert exit_info.value.code == 0
 	output = capsys.readouterr().out
-	assert '签到成功 1/1 · 实时余额 1/1' in output and '✅ main  实时余额 $0.00' in output
+	assert '签到成功 1/1 · 余额 1/1' in output and '✅ main  余额 $0.00' in output
 	assert ('余额未变，已跳过通知' if send_notifications else '本次未启用通知') in output
 	push.assert_not_called()
 
