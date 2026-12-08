@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from shlex import quote
 from urllib.parse import urlparse
 
 from rich.console import Console
@@ -149,7 +150,7 @@ class _AccountProgressDisplay:
 		self.progress = Progress(
 			TextColumn('{task.description}'),
 			BarColumn(bar_width=18),
-			TextColumn('step {task.completed:.0f}/{task.total:.0f}'),
+			TextColumn('步骤 {task.completed:.0f}/{task.total:.0f}'),
 			TextColumn('{task.fields[attempt]}'),
 			TextColumn('{task.fields[message]}'),
 			TimeElapsedColumn(),
@@ -219,7 +220,7 @@ class _AccountProgressDisplay:
 		self.progress.update(
 			log.task_id,
 			completed=step,
-			attempt=f'try {attempt}/{max_attempts}',
+			attempt=f'第 {attempt}/{max_attempts} 次' if attempt > 1 else '',
 			message=message,
 		)
 
@@ -257,13 +258,14 @@ def _format_progress_result(result: dict) -> str:
 	if not result['success']:
 		return '失败'
 	detail = result['daily_detail']
-	parts = ['完成']
+	parts = ['已签到']
 	quota = detail.get('after_quota')
 	reward = detail.get('check_in_reward')
-	if quota is not None:
-		parts.append(f'${quota:.2f}')
+	if quota is None:
+		return '已签到 · 余额未取得'
+	parts.append(f'余额 ${quota:.2f}')
 	if reward is not None:
-		parts.append(f'(+{reward:g})')
+		parts.append(f'(+${reward:.2f})')
 	return ' '.join(parts)
 
 
@@ -392,12 +394,13 @@ from utils.profiles import (
 )
 from utils.proxy import get_playwright_proxy, get_proxy_server
 from utils.rate_limit import CheckinDeferred, cooldowns, note_limit, remaining_limit, retry_after_seconds
+from utils.report import format_account_report
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 LAST_SESSIONS_FILE = 'last_sessions.json'
 DEFAULT_PROFILE_PROVIDER = 'agentrouter'
 CLI_COMMAND = 'checkin-agentrouter'
-NOTIFICATION_TITLE = 'AgentRouter Check-in'
+NOTIFICATION_TITLE = 'AgentRouter 每日签到'
 
 
 def load_balance_hash():
@@ -753,12 +756,12 @@ async def _github_required_action(page) -> str | None:
 	return None
 
 
+_PROFILE_ACTION_REASONS = {'verification_required': 'GitHub 授权需要双重验证', 'expired': '需要重新登录'}
+
+
 def _profile_action_hint(status: str, profile_name: str) -> str | None:
-	if status == 'verification_required':
-		return f'GitHub 授权需要双重验证，请运行 {CLI_COMMAND} add {profile_name}'
-	if status == 'expired':
-		return f'需要重新登录: {CLI_COMMAND} add {profile_name}'
-	return None
+	reason = _PROFILE_ACTION_REASONS.get(status)
+	return f'{reason}，请运行 {CLI_COMMAND} add {quote(profile_name)}' if reason else None
 
 
 def _capture_authorized_user(context, binding_page, provider_config, *, balances, balance_ready, interactive) -> asyncio.Future:
@@ -1085,11 +1088,13 @@ def run_profile_list(provider_name: str = DEFAULT_PROFILE_PROVIDER) -> int:
 	saved = set(list_profile_names(provider_name, profile_root=profile_root))
 	all_names = sorted(configured | saved)
 
-	print(f'Browser profiles for {provider_name}:')
+	title = 'AgentRouter' if provider_name == DEFAULT_PROFILE_PROVIDER else provider_name
+	print(f'{title} · 本地账号 {len(all_names)} 个')
 	if not all_names:
-		print('  (none)')
+		print(f'添加账号：{CLI_COMMAND} add <名称>')
 		return 0
 
+	commands = []
 	for name in all_names:
 		profile_status = get_profile_status(provider_name, name, profile_root=profile_root)
 		if profile_status == 'valid':
@@ -1100,14 +1105,15 @@ def run_profile_list(provider_name: str = DEFAULT_PROFILE_PROVIDER) -> int:
 			status = '⚠️'
 		else:
 			status = '❌'
-		source = []
-		if name in configured:
-			source.append('configured')
-		if name in saved:
-			source.append('saved')
+		source = ['已配置' if name in configured else '未配置', '已保存' if name in saved else '未保存']
 		if profile_status != 'missing':
-			source.append(profile_status)
-		print(f'  {status} {name}  ({", ".join(source)})')
+			labels = {'valid': '最近验证有效', 'expired': '登录已过期', 'verification_required': '待完成 GitHub 验证'}
+			source.append(labels.get(profile_status, '尚未验证'))
+		print(f'{status} {name}  {" · ".join(source)}')
+		if profile_status in _PROFILE_ACTION_REASONS:
+			commands.append(f'{CLI_COMMAND} add {quote(name)}')
+	if commands:
+		print('\n按账号运行\n' + '\n'.join(commands))
 	return 0
 
 
@@ -1129,9 +1135,9 @@ def run_profile_delete(provider_name: str, profile_name: str) -> int:
 		remove_agentrouter_profile_name_from_env_file(profile_name)
 		delete_last_session(profile_name)
 	if deleted:
-		print(f'Deleted browser profile "{profile_name}"')
+		print(f'✅ {profile_name}  已删除本地账号资料')
 	else:
-		print(f'Browser profile "{profile_name}" does not exist')
+		print(f'{profile_name}  本地没有已保存的账号资料')
 	return 0
 
 
@@ -1168,18 +1174,18 @@ async def run_profile_add(provider_name: str, profile_name: str) -> int:
 	)
 	if provider_name == DEFAULT_PROFILE_PROVIDER:
 		add_agentrouter_profile_name_to_env_file(profile_name)
-	print(f'[SUCCESS] {profile_name}: AgentRouter 授权已确认，账号已保存。')
+	print(f'✅ {profile_name}  AgentRouter 授权已确认，账号已保存')
 	return 0
 
 
 def print_usage() -> None:
-	print('Usage:')
-	print(f'  {CLI_COMMAND}                 Run daily check-in (option: --no-notify)')
-	print(f'  {CLI_COMMAND} add <name>      Add or verify one account with its GitHub profile')
-	print(f'  {CLI_COMMAND} balance [name] Read live balances without running check-in')
-	print(f'  {CLI_COMMAND} balance <name> --verify  Open this account’s wallet for manual verification')
-	print(f'  {CLI_COMMAND} list            List configured and saved browser profiles')
-	print(f'  {CLI_COMMAND} delete <name>   Delete a saved browser profile')
+	print('AgentRouter 命令')
+	print(f'  {CLI_COMMAND} [--no-notify]           执行每日签到')
+	print(f'  {CLI_COMMAND} balance [名称]         只查实时余额')
+	print(f'  {CLI_COMMAND} balance <名称> --verify  打开这个账号的钱包进行验证')
+	print(f'  {CLI_COMMAND} add <名称>             添加账号或重新授权')
+	print(f'  {CLI_COMMAND} list                   查看本地账号')
+	print(f'  {CLI_COMMAND} delete <名称>          删除本地账号资料')
 
 
 def balance_document_error(text: str) -> dict:
@@ -1189,13 +1195,18 @@ def balance_document_error(text: str) -> dict:
 	return {'success': False, 'error': '余额接口返回网页', 'use_dashboard': True}
 
 
-def balance_error_message(result: dict, name: str, *, offer_verification: bool = False) -> str:
-	message = result.get('error', '余额不可用')
-	if offer_verification and result.get('verification_required'):
-		return f'{message}。可运行 {CLI_COMMAND} balance {name} --verify'
-	if offer_verification and result.get('login_required'):
-		return f'{message}。请运行 {CLI_COMMAND} add {name}'
-	return message
+def describe_balance_issue(result: dict, account: AccountConfig, name: str, *, interactive: bool = False) -> dict:
+	if result.get('verification_required'):
+		fields = {'balance_hint': '官网钱包需要网页验证'}
+		if account.uses_github_browser() and not interactive:
+			fields['action_command'] = f'{CLI_COMMAND} balance {quote(name)} --verify'
+		return fields
+	if result.get('login_required'):
+		fields = {'balance_hint': '钱包需要重新登录'}
+		if account.uses_github_browser():
+			fields['action_command'] = f'{CLI_COMMAND} add {quote(account.browser_profile or name)}'
+		return fields
+	return {'balance_hint': result.get('error') or '实时余额未取得'}
 
 
 def get_user_info(client, headers, user_info_url: str, api_user: str | None = None):
@@ -1349,7 +1360,7 @@ async def read_saved_dashboard_balance(account_name, provider_config, profile_na
 		context = await launch_login_context(replace(settings, headless=not interactive, humanize=False), use_proxy=provider_config.use_proxy)
 		result = await read_wallet_in_context(context, provider_config, api_user, interactive=interactive)
 		if user_info_has_balance(result):
-			print(f'[INFO] {account_name}: 已从该账号的钱包核实余额')
+			debug_print(f'[INFO] {account_name}: 已从该账号的钱包核实余额')
 		return result
 	except Exception as exc:
 		return {'success': False, 'error': f'控制台余额未返回（{type(exc).__name__}）'}
@@ -1417,10 +1428,7 @@ def make_http_client_kwargs(account_name: str, *, use_proxy: bool) -> dict:
 	proxy_url = get_proxy_server(use_proxy=use_proxy)
 	if proxy_url:
 		client_kwargs['proxy'] = proxy_url
-		if is_debug_enabled():
-			print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
-		else:
-			print(f'[INFO] {account_name}: HTTP client proxy enabled')
+		debug_print(f'[INFO] {account_name}: HTTP client proxy enabled')
 	elif use_proxy:
 		print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
 	return client_kwargs
@@ -1506,59 +1514,12 @@ def format_daily_notification(
 	*,
 	success_count: int,
 	total_count: int,
-	execution_time: str,
+	execution_time: datetime | str,
 ) -> str:
-	"""格式化每日签到通知消息。"""
-	max_name_length = max((len(str(detail.get('name', ''))) for detail in account_details), default=0)
-	balance_texts = []
-	for detail in account_details:
-		if not detail.get('success'):
-			continue
-		quota = detail.get('after_quota')
-		balance_texts.append('余额获取失败' if quota is None else f'${quota:.2f}')
-	max_balance_length = max((len(text) for text in balance_texts), default=0)
-
-	def format_reward(reward) -> str:
-		if reward is None:
-			return ''
-		reward_text = f'{reward:.2f}'.rstrip('0').rstrip('.')
-		return f'本次签到+{reward_text}'
-
-	lines = [
-		'每日签到成功' if success_count == total_count else '每日签到未全部完成',
-		f'时间: {execution_time}',
-		f'结果: {success_count}/{total_count}',
-		f'实时余额: {sum(detail.get("after_quota") is not None for detail in account_details)}/{total_count}',
-		'',
-		'余额：',
-		'```text',
-	]
-
-	for detail in account_details:
-		name = str(detail.get('name', 'Account'))
-		status = '✅' if detail.get('success') else '❌'
-		quota = detail.get('after_quota')
-		if not detail.get('success'):
-			before = detail.get('before_quota')
-			quota_text = '获取失败' if before is None else f'签到前 ${before:.2f}'
-			if before is None and detail.get('last_reading'):
-				quota_text = balance_history.format_reading(detail['last_reading'])
-			hint = detail.get('failure_hint')
-			hint_text = f'  （{hint}）' if hint else ''
-			lines.append(f'{status} {name.ljust(max_name_length)}  {quota_text}{hint_text}')
-			continue
-		if quota is None:
-			status = '⚠️'
-			prior = detail.get('last_reading')
-			quota_text = detail.get('balance_hint', '余额获取失败') + (' · ' + balance_history.format_reading(prior) if prior else '')
-		else:
-			quota_text = f'${quota:.2f}'
-		reward_text = format_reward(detail.get('check_in_reward'))
-		reward_suffix = f'  （{reward_text}）' if reward_text else ''
-		lines.append(f'{status} {name.ljust(max_name_length)}  {quota_text.ljust(max_balance_length)}{reward_suffix}')
-
-	lines.append('```')
-	return '\n'.join(lines)
+	return format_account_report(
+		account_details, checkins=(success_count, total_count),
+		reported_at=datetime.fromisoformat(execution_time) if isinstance(execution_time, str) else execution_time,
+	)
 
 
 def should_send_notification(*, need_notify: bool, balance_changed: bool) -> bool:
@@ -1651,7 +1612,7 @@ async def query_previous_session_balance(
 	gate = _balance_query_gate.get()
 	if gate is None:
 		return await run_attempts()
-	_set_account_step(1, '等待签到前余额查询槽位')
+	_set_account_step(1, '等待查询签到前余额')
 	async with gate.hold(post_login=False):
 		return await run_attempts()
 
@@ -1730,7 +1691,7 @@ async def query_post_login_balance(
 	gate = _balance_query_gate.get()
 	if gate is None:
 		return await run_attempts()
-	_set_account_step(3, '等待签到后余额查询槽位')
+	_set_account_step(3, '等待查询签到后余额')
 	async with gate.hold(post_login=True):
 		return await run_attempts()
 
@@ -1767,7 +1728,7 @@ async def check_in_account(
 			_set_account_step(2, 'GitHub OAuth 登录')
 			login_result = await login_with_github_browser(account, account_name, provider_config, account.provider)
 		else:
-			_set_account_step(2, '等待 OAuth 槽位')
+			_set_account_step(2, '等待 GitHub 登录')
 			async with oauth_gate:
 				_set_account_step(2, 'GitHub OAuth 登录')
 				login_result = await login_with_github_browser(account, account_name, provider_config, account.provider)
@@ -1917,7 +1878,7 @@ async def show_balances(selected: str | None = None, *, interactive: bool = Fals
 		async with slots:
 			provider = config.get_provider(account.provider)
 			if provider is None:
-				return name, {'error': '账号服务未配置'}
+				return {'error': '账号服务未配置'}
 			cookies, user = parse_cookies(account.cookies), account.api_user
 			if account.uses_github_browser():
 				session = load_last_session(name) or {}
@@ -1925,13 +1886,13 @@ async def show_balances(selected: str | None = None, *, interactive: bool = Fals
 				user = marker.get('api_user') or session.get('api_user')
 				cookies = session.get('cookies') if str(user) == str(session.get('api_user')) else None
 			if not user:
-				return name, {'error': '缺少已绑定的账号身份'}
+				return {'error': '缺少已绑定的账号身份'}
 			if not cookies and not account.uses_github_browser():
-				return name, {'error': '没有可用的登录会话'}
+				return {'error': '没有可用的登录会话'}
 			try:
 				if interactive:
 					if not account.uses_github_browser():
-						return name, {'error': '该账号没有已绑定的钱包窗口'}
+						return {'error': '该账号没有已绑定的钱包窗口'}
 					print(f'[钱包] 打开 {name} 的官网钱包。官网确认余额后会自动关闭。')
 					result = await read_saved_dashboard_balance(name, provider, account.browser_profile or name, str(user), interactive=True)
 					balance_history.remember(provider.domain, user, result)
@@ -1939,25 +1900,25 @@ async def show_balances(selected: str | None = None, *, interactive: bool = Fals
 					result = await query_session_user_info(account, name, provider, cookies, str(user)) or {'error': '余额接口未返回数据'}
 				if not user_info_has_balance(result):
 					result['last_reading'] = balance_history.last_reading(provider.domain, user)
-					offer_hint = account.uses_github_browser() and (not interactive or result.get('login_required'))
-					result['error'] = balance_error_message(result, name, offer_verification=bool(offer_hint))
-				return name, result
+				return result
 			except Exception as exc:
-				return name, {'error': f'读取失败（{type(exc).__name__}）', 'last_reading': balance_history.last_reading(provider.domain, user)}
+				return {'error': f'读取失败（{type(exc).__name__}）', 'last_reading': balance_history.last_reading(provider.domain, user)}
 
+	print(f'AgentRouter 正在查询 {len(entries)} 个账号的余额…', flush=True)
 	limits_token = cooldowns.set({})
 	try:
 		results = await asyncio.gather(*(read(name, account) for name, account in entries))
 	finally:
 		cooldowns.reset(limits_token)
-	for name, result in results:
+	details = []
+	for (name, account), result in zip(entries, results, strict=True):
 		if user_info_has_balance(result):
-			print(f'[OK] {name}  余额 ${result["quota"]:.2f}  已使用 ${result["used_quota"]:.2f}')
+			details.append({'name': name, 'after_quota': result['quota'], 'used_quota': result['used_quota']})
 		else:
-			reason = result.get('error', '余额不可用')
-			prior = result.get('last_reading')
-			print(f'[FAILED] {name}  {reason}' + (' · ' + balance_history.format_reading(prior) if prior else ''))
-	return 0 if all(user_info_has_balance(result) for _, result in results) else 1
+			details.append({'name': name, 'last_reading': result.get('last_reading'),
+				**describe_balance_issue(result, account, name, interactive=interactive)})
+	print(format_account_report(details, reported_at=datetime.now().astimezone()))
+	return 0 if all(row.get('after_quota') is not None for row in details) else 1
 
 
 async def process_account_for_main(
@@ -1969,7 +1930,6 @@ async def process_account_for_main(
 	account_name = account.get_display_name(account_index)
 	account_detail = {'name': account_name, 'success': False, 'after_quota': None, 'check_in_reward': None}
 	current_balance = None
-	notification_content = None
 	need_notify = False
 
 	try:
@@ -1978,17 +1938,17 @@ async def process_account_for_main(
 		)
 		account_detail['success'] = success
 
+		if not user_info_has_balance(user_info_after) and user_info_has_balance(user_info_before):
+			account_detail['before_quota'] = user_info_before['quota']
 		if success and not user_info_has_balance(user_info_after):
 			need_notify = True
 			if user_info_after and user_info_after.get('error'):
-				account_detail['balance_hint'] = balance_error_message(user_info_after, account_name, offer_verification=account.uses_github_browser())
+				account_detail.update(describe_balance_issue(user_info_after, account, account_name))
 
 		if not success:
 			need_notify = True
 			if user_info_after and user_info_after.get('error'):
 				account_detail['failure_hint'] = user_info_after['error']
-			if user_info_has_balance(user_info_before):
-				account_detail['before_quota'] = user_info_before['quota']
 			if account.uses_github_browser():
 				profile_name = account.browser_profile or account_name
 				status = get_profile_status(
@@ -1996,9 +1956,9 @@ async def process_account_for_main(
 					profile_name,
 					profile_root=get_profile_root(),
 				)
-				if hint := _profile_action_hint(status, profile_name):
-					account_detail['failure_hint'] = hint
-			print(f'[NOTIFY] {account_name} failed, will send notification')
+				if reason := _PROFILE_ACTION_REASONS.get(status):
+					account_detail['failure_hint'] = reason
+					account_detail['action_command'] = f'{CLI_COMMAND} add {quote(profile_name)}'
 
 		if user_info_has_balance(user_info_after):
 			current_quota = user_info_after['quota']
@@ -2008,7 +1968,7 @@ async def process_account_for_main(
 
 			# 签到前余额会在 OAuth 重试前独立查询并固定。连续三次拿不到时保持 None，
 			# 后续签到仍可重试，但通知不显示本次增量。
-			if user_info_before and user_info_before.get('success'):
+			if success and user_info_has_balance(user_info_before):
 				account_detail['check_in_reward'] = calculate_check_in_reward(user_info_before, user_info_after)
 
 		if account_detail['after_quota'] is None and account.uses_github_browser():
@@ -2020,25 +1980,16 @@ async def process_account_for_main(
 				if prior:
 					account_detail['last_reading'] = prior
 
-		if need_notify:
-			status = '[SUCCESS]' if success else '[FAIL]'
-			account_result = f'{status} {account_name}'
-			if user_info_after and user_info_after.get('success'):
-				account_result += f'\n{user_info_after["display"]}'
-			elif user_info_after:
-				account_result += f'\n{user_info_after.get("error", "Unknown error")}'
-			notification_content = account_result
-
 	except Exception as e:
-		print(f'[FAILED] {account_name} processing exception: {e}')
+		reason = f'账号处理异常（{type(e).__name__}）'
+		account_detail['balance_hint' if account_detail['success'] else 'failure_hint'] = reason
+		print(f'[FAILED] {account_name}: {reason}')
 		need_notify = True
-		notification_content = f'[FAIL] {account_name} exception: {str(e)[:50]}...'
 
 	return {
 		'account_key': account_key,
 		'success': account_detail['success'],
 		'need_notify': need_notify,
-		'notification_content': notification_content,
 		'current_balance': current_balance,
 		'daily_detail': account_detail,
 	}
@@ -2094,41 +2045,33 @@ async def main(*, send_notifications: bool = True):
 			print(f'[INFO] Proxy endpoint available: {proxy_server} (enabled per provider use_proxy)')
 		else:
 			print('[INFO] CHECKIN_PROXY_URL not set; providers with use_proxy=true will run without proxy')
-	else:
-		print('[INFO] Debug mode disabled (set DEBUG_MODE=true to enable screenshots and verbose logs)')
-
-	print('[SYSTEM] AgentRouter local check-in script started')
-	print(f'[TIME] Execution time: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
 
 	app_config = AppConfig.load_from_env()
-	print(f'[INFO] Loaded {len(app_config.providers)} provider configuration(s)')
+	debug_print(f'[INFO] Loaded {len(app_config.providers)} provider configuration(s)')
 	if is_debug_enabled():
 		for provider_name, provider in sorted(app_config.providers.items()):
 			print(f'[INFO] Provider "{provider_name}": use_proxy={provider.use_proxy}')
 
 	accounts = load_all_accounts()
 	if not accounts:
-		error_msg = '[FAILED] Unable to load account configuration, program exits'
+		error_msg = '没有可用的账号配置，请运行 checkin-agentrouter list 查看账号。'
 		print(error_msg)
 		if send_notifications:
 			notify.push_message(NOTIFICATION_TITLE, error_msg, msg_type='text')
 		sys.exit(1)
 
-	print(f'[INFO] Found {len(accounts)} account configurations')
+	print(f'AgentRouter 正在为 {len(accounts)} 个账号签到…', flush=True)
 
 	last_balance_hash = load_balance_hash()
 
 	success_count = 0
 	total_count = len(accounts)
-	notification_content = []
 	current_balances = {}
 	daily_notification_details = []
 	need_notify = False
-	balance_changed = False
 	concurrency = get_checkin_concurrency()
 	oauth_concurrency = min(get_oauth_concurrency(), concurrency)
-	print(f'[INFO] Account concurrency: {concurrency}')
-	print(f'[INFO] GitHub OAuth concurrency: {oauth_concurrency}')
+	debug_print(f'[INFO] Account concurrency: {concurrency}, GitHub OAuth concurrency: {oauth_concurrency}')
 	semaphore = asyncio.Semaphore(concurrency)
 	oauth_semaphore = asyncio.Semaphore(oauth_concurrency)
 	balance_query_gate = _BalanceQueryGate()
@@ -2221,51 +2164,30 @@ async def main(*, send_notifications: bool = True):
 			success_count += 1
 		if result['need_notify']:
 			need_notify = True
-		if result['notification_content']:
-			notification_content.append(result['notification_content'])
 		if result['current_balance']:
 			current_balances[result['account_key']] = result['current_balance']
 		daily_notification_details.append(result['daily_detail'])
 
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
-	if current_balance_hash:
-		if last_balance_hash is None:
-			balance_changed = True
-			need_notify = True
-			print('[NOTIFY] First run detected, will send notification with current balances')
-		elif current_balance_hash != last_balance_hash:
-			balance_changed = True
-			need_notify = True
-			print('[NOTIFY] Balance changes detected, will send notification')
-		else:
-			print('[INFO] No balance changes detected')
+	balance_changed = current_balance_hash is not None and current_balance_hash != last_balance_hash
+	content = format_daily_notification(
+		daily_notification_details, success_count=success_count, total_count=total_count,
+		execution_time=datetime.now().astimezone(),
+	)
+	if is_debug_enabled() and (screenshot_paths := take_pending_screenshots()):
+		run_id = os.getenv('GITHUB_RUN_ID', '').strip()
+		repo = os.getenv('GITHUB_REPOSITORY', '').strip()
+		location = f'https://github.com/{repo}/actions/runs/{run_id}' if run_id and repo else 'checkin_screenshots/'
+		content += f'\n\n调试截图 {len(screenshot_paths)} 张 · {location}'
 
+	print(content)
 	notification_failed = False
-	if should_send_notification(need_notify=need_notify, balance_changed=balance_changed):
-		execution_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-		notify_content = format_daily_notification(
-			daily_notification_details,
-			success_count=success_count,
-			total_count=total_count,
-			execution_time=execution_time,
-		)
-		screenshot_paths = take_pending_screenshots() if is_debug_enabled() else []
-		if screenshot_paths:
-			github_run_id = os.getenv('GITHUB_RUN_ID', '').strip()
-			github_repo = os.getenv('GITHUB_REPOSITORY', '').strip()
-			screenshot_hint = f'[SCREENSHOT] {len(screenshot_paths)} debug screenshot(s) saved'
-			if github_run_id and github_repo:
-				run_url = f'https://github.com/{github_repo}/actions/runs/{github_run_id}'
-				screenshot_hint += f'. Download artifact `checkin-screenshots-{github_run_id}` from: {run_url}'
-			else:
-				screenshot_hint += ' to `checkin_screenshots/`'
-			notify_content += f'\n\n{screenshot_hint}'
-
-		print(notify_content)
-		if send_notifications:
-			notification_failed = notify.push_message(NOTIFICATION_TITLE, notify_content, msg_type='text') is False
+	if not send_notifications:
+		print('飞书 · 本次未启用通知')
+	elif should_send_notification(need_notify=need_notify, balance_changed=balance_changed):
+		notification_failed = notify.push_message(NOTIFICATION_TITLE, content, msg_type='text') is False
 	else:
-		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
+		print('飞书 · 余额未变，已跳过通知')
 
 	if len(current_balances) == total_count and current_balance_hash and send_notifications and not notification_failed:
 		save_balance_hash(current_balance_hash)
@@ -2284,6 +2206,9 @@ def run_main():
 			return
 
 		command = args[0]
+		if args in (['-h'], ['--help']):
+			print_usage()
+			return
 		if command == 'balance' and len(args) == 3 and args[2] == '--verify':
 			sys.exit(asyncio.run(show_balances(args[1], interactive=True)))
 		if args == ['balance', '--verify']:

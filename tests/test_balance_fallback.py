@@ -239,7 +239,7 @@ async def test_interactive_balance_command_uses_only_selected_profile_and_saves_
 	wallet.assert_not_awaited()
 	assert await checkin.show_balances('second', interactive=True) == 0
 	wallet.assert_awaited_once_with('second', provider, 'second-profile', '9', interactive=True)
-	assert '[OK] second  余额 $2.00' in capsys.readouterr().out
+	assert '✅ second  实时余额 $2.00' in capsys.readouterr().out
 	assert balance_history.last_reading(provider.domain, '9')['quota'] == 2
 	assert balance_history.last_reading(provider.domain, '1') is None
 

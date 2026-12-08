@@ -45,8 +45,13 @@ def last_reading(domain, user):
 	return None
 
 
-def format_reading(reading):
-	return f'上次核实 ${reading["quota"]:.2f}（{reading["observed_at"]}）'
+def format_reading(reading, *, relative_to: datetime | None = None):
+	stamp = reading['observed_at']
+	if relative_to is not None:
+		when = datetime.fromisoformat(stamp)
+		if when.date() == relative_to.date() and when.utcoffset() == relative_to.utcoffset():
+			stamp = when.strftime('%H:%M:%S')
+	return f'上次核实 ${reading["quota"]:.2f}（{stamp}）'
 
 
 def forget(domain, user):

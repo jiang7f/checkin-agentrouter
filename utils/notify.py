@@ -44,7 +44,7 @@ class NotificationKit:
 		data = {
 			'msg_type': 'interactive',
 			'card': {
-				'elements': [{'tag': 'markdown', 'content': content, 'text_align': 'left'}],
+				'elements': [{'tag': 'div', 'text': {'tag': 'plain_text', 'content': content}}],
 				'header': {'template': 'blue', 'title': {'content': title, 'tag': 'plain_text'}},
 			},
 		}
@@ -52,16 +52,16 @@ class NotificationKit:
 
 	def push_message(self, title: str, content: str, msg_type: Literal['text'] = 'text'):
 		if not self.feishu_webhook:
-			print('[Feishu]: 未配置通知，已跳过。')
+			print('飞书 · 未配置通知')
 			return None
 		try:
 			self.send_feishu(title, content)
-			print('[Feishu]: Message push successful!')
+			print('飞书 · 已发送')
 			return True
 		except httpx.HTTPError as exc:
-			print(f'[Feishu]: Message push failed ({type(exc).__name__})')
+			print(f'飞书 · 发送失败（{type(exc).__name__}）')
 		except Exception as e:
-			print(f'[Feishu]: Message push failed! Reason: {str(e)}')
+			print(f'飞书 · 发送失败（{e}）')
 		return False
 
 

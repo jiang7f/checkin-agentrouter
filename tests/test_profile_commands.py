@@ -47,7 +47,7 @@ def test_profile_list_command_shows_configured_and_saved_profiles(monkeypatch, t
 	output = capsys.readouterr().out
 	assert exit_code == 0
 	assert '✅ profile_main' in output
-	assert 'valid' in output
+	assert '已配置 · 已保存 · 最近验证有效' in output
 	assert '⚠️ old' in output
 	assert 'old' in output
 
@@ -69,7 +69,7 @@ def test_profile_delete_command_removes_saved_profile(monkeypatch, tmp_path, cap
 
 	output = capsys.readouterr().out
 	assert exit_code == 0
-	assert 'Deleted browser profile "profile_main"' in output
+	assert 'profile_main  已删除本地账号资料' in output
 	assert not profile_dir.exists()
 	assert 'AGENTROUTER_ACCOUNTS=["profile_backup"]' in env_file.read_text()
 	assert checkin.load_last_sessions() == {'profile_backup': {'cookies': {'session': 'backup'}, 'api_user': '2'}}

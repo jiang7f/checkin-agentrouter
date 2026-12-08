@@ -41,7 +41,7 @@ def test_send_feishu(mock_httpx_client, notification_kit):
 	assert args == ('https://open.feishu.cn/open-apis/bot/v2/hook/test-token',)
 	assert kwargs['json']['msg_type'] == 'interactive'
 	assert kwargs['json']['card']['header']['title']['content'] == '测试标题'
-	assert kwargs['json']['card']['elements'][0]['content'] == '测试内容'
+	assert kwargs['json']['card']['elements'][0]['text'] == {'tag': 'plain_text', 'content': '测试内容'}
 
 
 def test_http_response_error(notification_kit):

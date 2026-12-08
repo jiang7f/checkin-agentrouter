@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Literal
 
+from utils.debug import debug_print
 from utils.profiles import validate_profile_name
 
 
@@ -136,7 +137,7 @@ class AppConfig:
 						print(f'[WARNING] Failed to parse provider "{name}": {e}, skipping')
 						continue
 
-				print(f'[INFO] Loaded {len(providers_data)} custom provider(s) from PROVIDERS environment variable')
+				debug_print(f'[INFO] Loaded {len(providers_data)} custom provider(s) from PROVIDERS environment variable')
 			except json.JSONDecodeError as e:
 				print(
 					f'[WARNING] Failed to parse PROVIDERS environment variable: {e}, using default configuration only'

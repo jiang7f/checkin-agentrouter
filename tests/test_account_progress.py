@@ -57,16 +57,16 @@ def test_progress_display_renders_step_attempt_and_final_balance():
 	display.start()
 	try:
 		display.update(log, step=2, message='GitHub OAuth 登录', attempt=2, max_attempts=6)
-		display.finish(log, '完成 $31.80 (+25)')
+		display.finish(log, '已签到 余额 $31.80 (+$25.00)')
 		display.refresh()
 	finally:
 		display.stop()
 
 	output = stream.getvalue()
 	assert 'main' in output
-	assert 'step 4/4' in output
-	assert 'try 2/6' in output
-	assert '完成 $31.80 (+25)' in output
+	assert '步骤 4/4' in output
+	assert '第 2/6 次' in output
+	assert '已签到 余额 $31.80 (+$25.00)' in output
 
 
 def test_progress_timer_starts_only_when_account_begins(monkeypatch):
@@ -143,7 +143,7 @@ def test_format_progress_result_omits_missing_balance_and_reward():
 		'daily_detail': {'after_quota': None, 'check_in_reward': None},
 	}
 
-	assert checkin._format_progress_result(result) == '完成'
+	assert checkin._format_progress_result(result) == '已签到 · 余额未取得'
 
 
 def test_progress_requires_tty_multiple_accounts_and_parallel_concurrency(monkeypatch):
@@ -231,8 +231,8 @@ async def test_tty_main_hides_success_logs_and_keeps_final_progress_rows(monkeyp
 	assert '[INFO] successful detail should stay hidden' not in output
 	assert 'one' in output
 	assert 'two' in output
-	assert 'step 4/4' in output
-	assert '完成 $31.80 (+25)' in output
+	assert '步骤 4/4' in output
+	assert '已签到 余额 $31.80 (+$25.00)' in output
 
 
 @pytest.mark.asyncio
@@ -260,7 +260,7 @@ async def test_tty_main_prints_failed_account_buffer_after_progress(monkeypatch)
 	assert '[two] 失败详情' in output
 	assert '[FAILED] two: oauth timeout' in output
 	first_heading = output.index('[one] 失败详情')
-	assert output.rfind('step 0/4', 0, first_heading) != -1
+	assert output.rfind('步骤 0/4', 0, first_heading) != -1
 
 
 @pytest.mark.asyncio
@@ -385,7 +385,7 @@ async def test_tty_main_exception_classifies_mixed_account_outcomes(monkeypatch)
 		await checkin.main()
 
 	output = stream.getvalue()
-	assert '完成 $31.80 (+25)' in output
+	assert '已签到 余额 $31.80 (+$25.00)' in output
 	assert '[one] 中断详情' not in output
 	assert '[one] 调试详情' not in output
 	assert '[INFO] one successful detail should stay hidden' not in output
@@ -394,5 +394,5 @@ async def test_tty_main_exception_classifies_mixed_account_outcomes(monkeypatch)
 	assert '[three] 中断详情' in output
 	assert '[FAILED] three crashed' in output
 	first_heading = min(output.index('[two] 失败详情'), output.index('[three] 中断详情'))
-	assert output.rfind('完成 $31.80 (+25)', 0, first_heading) != -1
+	assert output.rfind('已签到 余额 $31.80 (+$25.00)', 0, first_heading) != -1
 	assert output.rfind('中断', 0, first_heading) != -1

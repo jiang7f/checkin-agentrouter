@@ -1,0 +1,57 @@
+"""签到、独立余额查询和飞书共用的纯文本汇总。"""
+
+from datetime import datetime
+
+from utils.balance_history import format_reading
+
+
+def _account_line(detail: dict, reported_at: datetime, shared_hint: str | None, mixed_checkins: bool) -> str:
+	name = detail['name']
+	quota = detail.get('after_quota')
+	failed = detail.get('success') is False
+	mark = '❌' if failed else ('⚠️' if quota is None else '✅')
+	parts = []
+	if failed:
+		parts.append('签到失败')
+		if detail.get('failure_hint'):
+			parts.append(detail['failure_hint'])
+	elif mixed_checkins:
+		parts.append('已签到')
+
+	if quota is not None:
+		parts.append(f'实时余额 ${quota:.2f}')
+		if detail.get('used_quota') is not None:
+			parts.append(f'已用 ${detail["used_quota"]:.2f}')
+		if not failed and detail.get('check_in_reward') is not None:
+			parts.append(f'额度增量 +${detail["check_in_reward"]:.2f}')
+	else:
+		if not failed and not shared_hint:
+			parts.append(detail.get('balance_hint') or '实时余额未取得')
+		if detail.get('before_quota') is not None:
+			parts.append(f'签到前 ${detail["before_quota"]:.2f}')
+		elif detail.get('last_reading'):
+			parts.append(format_reading(detail['last_reading'], relative_to=reported_at))
+		elif not failed:
+			parts.append('无历史记录')
+	return f'{mark} {name}  ' + ' · '.join(parts)
+
+
+def format_account_report(details: list[dict], *, reported_at: datetime, checkins: tuple[int, int] | None = None) -> str:
+	live = sum(row.get('after_quota') is not None for row in details)
+	total = len(details) if checkins is None else checkins[1]
+	headline = f'实时余额 {live}/{total}'
+	if checkins is not None:
+		headline = f'签到成功 {checkins[0]}/{total} · {headline}'
+	lines = [f'AgentRouter · {headline}', reported_at.strftime('%Y-%m-%d %H:%M:%S %Z').rstrip(), '']
+	shared_hint = details[0].get('balance_hint') if len(details) > 1 else None
+	if shared_hint and all(row.get('after_quota') is None and row.get('success') is not False
+			and row.get('balance_hint') == shared_hint for row in details):
+		lines.append(shared_hint)
+	else:
+		shared_hint = None
+	mixed = checkins is not None and 0 < checkins[0] < total
+	lines.extend(_account_line(row, reported_at, shared_hint, mixed) for row in details)
+	commands = dict.fromkeys(row['action_command'] for row in details if row.get('action_command'))
+	if commands:
+		lines.extend(['', '按账号运行', *commands])
+	return '\n'.join(lines)

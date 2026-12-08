@@ -241,10 +241,7 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 	proxy = get_playwright_proxy(use_proxy=use_proxy)
 	if proxy:
 		launch_kwargs['proxy'] = proxy
-		if is_debug_enabled():
-			print(f'[INFO] Browser proxy enabled: {proxy["server"]}')
-		else:
-			print('[INFO] Browser proxy enabled')
+		debug_print('[INFO] Browser proxy enabled')
 	elif use_proxy:
 		print('[WARN] Provider requires proxy but CHECKIN_PROXY_URL is not set')
 
