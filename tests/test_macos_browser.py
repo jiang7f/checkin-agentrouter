@@ -142,7 +142,7 @@ def test_only_automatic_checkin_prepares_background_browser(monkeypatch, command
 		with pytest.raises(SystemExit) as exit_info:
 			checkin.run_main()
 		assert exit_info.value.code == 0
-		assert calls == ['add']
+		assert calls == [command[0]]
 	else:
 		checkin.run_main()
 		assert calls == ['prepare', 'checkin']

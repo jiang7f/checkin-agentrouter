@@ -1,6 +1,8 @@
+import asyncio
 import json
-from pathlib import Path
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -10,24 +12,22 @@ from utils.config import AccountConfig, AppConfig, ProviderConfig
 from utils.profiles import is_profile_expired, read_profile_marker
 
 
-def test_oauth_callback_requires_closed_popup_or_provider_callback():
-	provider_page = SimpleNamespace(url='https://agentrouter.org/login')
-	github_login = SimpleNamespace(
-		url='https://github.com/login?return_to=%2Flogin%2Foauth%2Fauthorize',
-		is_closed=lambda: False,
-	)
-	closed_popup = SimpleNamespace(url='about:blank', is_closed=lambda: True)
-	provider_callback = SimpleNamespace(
-		url='https://agentrouter.org/api/oauth/github?code=code',
-		is_closed=lambda: False,
-	)
-
-	assert checkin._oauth_callback_completed(github_login, provider_page, 'https://agentrouter.org') is False
-	assert checkin._oauth_callback_completed(closed_popup, provider_page, 'https://agentrouter.org') is True
-	assert checkin._oauth_callback_completed(provider_callback, provider_page, 'https://agentrouter.org') is True
-	assert checkin._github_profile_requires_login(github_login) is True
-	assert checkin._github_profile_requires_login(closed_popup) is False
-	assert checkin._github_profile_requires_login(provider_callback) is False
+@pytest.mark.parametrize(
+	('url', 'title', 'expected'),
+	[
+		('https://github.com/login?return_to=%2Flogin%2Foauth', 'Sign in to GitHub', 'expired'),
+		(
+			'https://github.com/login/oauth/authorize?state=opaque',
+			'Verify two-factor authentication',
+			'verification_required',
+		),
+		('https://github.com/login/oauth/authorize', 'Authorize AgentRouter', None),
+		('https://agentrouter.org/login', 'Sign in', None),
+	],
+)
+async def test_classifies_the_actual_oauth_page(url, title, expected):
+	page = SimpleNamespace(url=url, is_closed=lambda: False, title=AsyncMock(return_value=title))
+	assert await checkin._github_required_action(page) == expected
 
 
 @pytest.mark.asyncio
@@ -87,281 +87,70 @@ async def test_check_in_account_uses_github_browser_before_cookie_auth(monkeypat
 	assert calls['check_in']['use_proxy'] is True
 
 
-@pytest.mark.asyncio
-async def test_login_with_github_browser_uses_persistent_profile_and_oauth(monkeypatch, tmp_path):
-	class FakeContext:
-		def __init__(self):
-			self.cleared = []
-			self.cleared_domains = []
-			self.cookies_value = [
-				{'name': 'session', 'value': 'new-session'},
-				{'name': 'other', 'value': 'value'},
-			]
-			self.closed = False
-			self.page = FakePage(self)
-			self.pages = [self.page]
-
-		async def new_page(self):
-			return self.page
-
-		async def clear_cookies(self, **kwargs):
-			self.cleared.append(kwargs)
-			if 'domain' in kwargs:
-				self.cleared_domains.append(kwargs['domain'])
-
-		async def cookies(self):
-			return self.cookies_value
-
-		async def close(self):
-			self.closed = True
-
-	class FakePage:
-		def __init__(self, context):
-			self.context = context
-			self.urls = []
-			self.url = 'about:blank'
-			self.init_scripts = []
-			self.wait_for_url_timeouts = []
-			self.closed = False
-
-		async def goto(self, url, **kwargs):
-			self.urls.append(url)
-			self.url = url
-
-		async def wait_for_url(self, *args, **kwargs):
-			self.wait_for_url_timeouts.append(kwargs['timeout'])
-			raise TimeoutError
-
-		async def add_init_script(self, script):
-			self.init_scripts.append(script)
-
-		async def close(self):
-			self.closed = True
-
-		def is_closed(self):
-			return self.closed
-
-	context = FakeContext()
-	settings_seen = {}
-
-	def fake_load_browser_login_settings(
-		account_name,
-		provider_name,
-		*,
-		persist_profile,
-		browser_profile=None,
-		reset_profile=False,
-	):
-		settings_seen['args'] = (account_name, provider_name, persist_profile, browser_profile, reset_profile)
-		return SimpleNamespace(
-			headless=True,
-			humanize=True,
-			wait_timeout_ms=60_000,
-			profile_dir=tmp_path / 'existing-profile',
-			cloakbrowser_binary_path=None,
-			persist_profile=True,
-			browser_profile=browser_profile,
-		)
-
-	async def fake_launch_login_context(settings, *, use_proxy):
-		settings_seen['use_proxy'] = use_proxy
-		return context
-
-	async def fake_prepare_browser_page(page):
-		settings_seen['prepared'] = page
-
-	async def fake_navigate_login_page(page, login_url, timeout_ms, *, provider, account_name):
-		settings_seen['navigate'] = (page, login_url, timeout_ms, provider, account_name)
-		await page.goto(login_url)
-
-	async def fake_click_github_login_entry(page, timeout_ms, *, provider, account_name):
-		settings_seen['github_click'] = (page, timeout_ms, provider, account_name)
-		popup = FakePage(context)
-		popup.url = 'https://github.com/login/oauth/authorize'
-		context.pages.append(popup)
+@pytest.mark.parametrize('flow', ['popup', 'same_page', 'no_receipt', 'wrong_user', 'limited'])
+async def test_scheduled_auth_requires_official_receipt_and_matching_account(monkeypatch, tmp_path, flow):
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	settings = BrowserLoginSettings(True, False, 300, tmp_path, None, True, 'chosen')
+	page, context = MagicMock(), MagicMock()
+	page.is_closed.return_value = False
+	context.pages = [page]
+	context.close = AsyncMock()
+	context.new_page = AsyncMock(return_value=page)
+	context.cookies = AsyncMock(return_value=[{'name': 'session', 'value': 'new'}])
+	listeners = {}
+	context.on.side_effect = context.once.side_effect = listeners.__setitem__
+	async def goto(url, **kwargs):
+		page.url = url
+	page.goto = AsyncMock(side_effect=goto)
+	async def emit(path, data, status=200):
+		await listeners['response'](SimpleNamespace(url=provider.domain+path, status=status, headers={'retry-after': '9'},
+			request=SimpleNamespace(method='GET'), json=AsyncMock(return_value=data)))
+	self_data = {'success': True, 'data': {'id': 42, 'quota': 0, 'used_quota': 0}}
+	async def entry(*args, **kwargs):
+		if flow == 'limited':
+			await emit('/api/oauth/state', {}, 429)
+		else:
+			await emit(provider.user_info_path, self_data)  # Old identity cannot stand in for a callback.
+			if flow == 'popup':
+				popup = MagicMock()
+				listeners['page'](popup)
+				popup.once.call_args.args[1]()
+			if flow != 'no_receipt':
+				await emit(provider.github_auth_path, {'success': True, 'data': {'id': 17 if flow == 'wrong_user' else 42}})
+				await emit(provider.user_info_path, self_data)
 		return True
-
-	async def fake_get_session_cookie_value(page, *, cookie_url=None):
-		settings_seen['session_baseline'] = (page, cookie_url)
-		return 'login-session'
-
-	async def fake_confirm_github_oauth(page, timeout_ms):
-		settings_seen['oauth_confirmation'] = (page, timeout_ms)
-		page.closed = True
-		return True
-
-	async def fake_wait_for_session_cookie(page, timeout_ms, *, cookie_url=None, previous_value=None):
-		settings_seen['session_wait'] = (page, timeout_ms, cookie_url, previous_value)
-		return True
-
-	async def fake_verify_browser_login(page, console_url, timeout_ms):
-		settings_seen['verify'] = (page, console_url, timeout_ms)
-		return None
-
-	monkeypatch.setattr(checkin, 'load_browser_login_settings', fake_load_browser_login_settings)
-	monkeypatch.setattr(checkin, 'launch_login_context', fake_launch_login_context)
-	monkeypatch.setattr(checkin, 'prepare_browser_page', fake_prepare_browser_page)
-	monkeypatch.setattr(checkin, 'navigate_login_page', fake_navigate_login_page)
-	monkeypatch.setattr(checkin, 'click_github_login_entry', fake_click_github_login_entry)
-	monkeypatch.setattr(checkin, 'get_session_cookie_value', fake_get_session_cookie_value, raising=False)
-	monkeypatch.setattr(checkin, 'confirm_github_oauth', fake_confirm_github_oauth, raising=False)
-	monkeypatch.setattr(checkin, 'wait_for_session_cookie', fake_wait_for_session_cookie, raising=False)
-	monkeypatch.setattr(checkin, 'verify_browser_login', fake_verify_browser_login)
-	monkeypatch.setattr(
-		checkin,
-		'load_last_session',
-		lambda account_name: {'cookies': {'session': 'previous-session'}, 'api_user': '123456'},
-	)
-
-	provider = ProviderConfig(
-		name='agentrouter',
-		domain='https://agentrouter.org',
-		use_proxy=True,
-		github_auth_path='/api/oauth/github',
-	)
-	(tmp_path / 'existing-profile').mkdir()
-	(tmp_path / 'existing-profile' / '.anyrouter-profile.json').write_text('{"status":"expired"}')
-
-	account = AccountConfig(
-		name='profile_main',
-		provider='agentrouter',
-		cookies=None,
-		api_user=None,
-		github_browser=True,
-		browser_profile='profile_main',
-	)
-	result = await checkin.login_with_github_browser(account, 'profile_main', provider, 'agentrouter')
-
-	assert result == checkin.BrowserLoginResult(
-		cookies={'session': 'new-session', 'other': 'value'},
-		api_user='123456',
-		user_profile=None,
-	)
-	assert settings_seen['args'] == ('profile_main', 'agentrouter', True, 'profile_main', False)
-	assert settings_seen['use_proxy'] is True
-	assert 'agentrouter.org' in context.cleared_domains
-	assert '.agentrouter.org' in context.cleared_domains
-	assert 'github.com' not in context.cleared_domains
-	assert any("localStorage.removeItem('user')" in script for script in context.page.init_scripts)
-	assert context.page.urls == ['https://agentrouter.org/login']
-	assert settings_seen['navigate'][1] == 'https://agentrouter.org/login'
-	assert settings_seen['github_click'][2:] == ('agentrouter', 'profile_main')
-	assert context.page.wait_for_url_timeouts == []
-	assert settings_seen['oauth_confirmation'][0] is context.pages[-1]
-	assert settings_seen['oauth_confirmation'][1] == 10_000
-	assert settings_seen['session_baseline'][1] == 'https://agentrouter.org'
-	assert settings_seen['session_wait'][1:] == (8_000, 'https://agentrouter.org', 'login-session')
-	assert settings_seen['verify'][1] == 'https://agentrouter.org/console'
-	assert context.closed is True
-	assert json.loads((tmp_path / 'existing-profile' / '.anyrouter-profile.json').read_text())['status'] == 'valid'
+	monkeypatch.setattr(checkin, 'fresh_provider_session', lambda *args: nullcontext())
+	monkeypatch.setattr(checkin, 'prepare_browser_page', AsyncMock())
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	monkeypatch.setattr(checkin, 'click_github_login_entry', AsyncMock(side_effect=entry))
+	monkeypatch.setattr(checkin, 'read_profile_marker', lambda *a, **kw: {'api_user': '42'})
+	monkeypatch.setattr(checkin, 'wait_for_session_cookie', AsyncMock(return_value=True))
+	if flow in ('no_receipt', 'wrong_user', 'limited'):
+		expected = {'no_receipt':'未收到', 'wrong_user':'不同的账号', 'limited':'429'}[flow]
+		with pytest.raises(checkin.CheckinDeferred, match=expected):
+			await checkin.perform_github_browser_login('chosen', provider, 'agentrouter', settings)
+	else:
+		result = await checkin.perform_github_browser_login('chosen', provider, 'agentrouter', settings)
+		assert result.api_user == '42' and result.live_balance['quota'] == 0
+	assert [c.args[0] for c in page.goto.await_args_list] == [provider.domain+'/login']
+	context.close.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_github_browser_login_falls_back_to_auth_url_when_click_stays_on_login(monkeypatch):
-	class FakeContext:
-		def __init__(self):
-			self.closed = False
-			self.page = FakePage(self)
-			self.pages = [self.page]
-
-		async def new_page(self):
-			return self.page
-
-		async def clear_cookies(self, **kwargs):
-			pass
-
-		async def cookies(self):
-			return [{'name': 'session', 'value': 'new-session'}]
-
-		async def close(self):
-			self.closed = True
-
-	class FakePage:
-		def __init__(self, context):
-			self.context = context
-			self.url = 'about:blank'
-			self.urls = []
-			self.wait_for_url_timeouts = []
-
-		async def goto(self, url, **kwargs):
-			self.urls.append(url)
-			self.url = url
-
-		async def wait_for_url(self, *args, **kwargs):
-			self.wait_for_url_timeouts.append(kwargs['timeout'])
-			if kwargs['timeout'] == 3_000:
-				raise TimeoutError
-			self.url = 'https://agentrouter.org/console'
-
-		async def evaluate(self, script):
-			return {'clientId': 'github-client-id', 'state': 'oauth-state'}
-
-		async def close(self):
-			pass
-
-	context = FakeContext()
-	baselines = iter(('login-session', 'oauth-state-session'))
-	calls = {}
-
-	async def fake_launch_login_context(settings, *, use_proxy):
-		return context
-
-	async def fake_prepare_browser_page(page):
-		pass
-
-	async def fake_navigate_login_page(page, login_url, timeout_ms, *, provider, account_name):
-		await page.goto(login_url)
-
-	async def fake_click_github_login_entry(page, timeout_ms, *, provider, account_name):
-		return True
-
-	async def fake_get_session_cookie_value(page, *, cookie_url=None):
-		return next(baselines)
-
-	async def fake_wait_for_session_cookie(page, timeout_ms, *, cookie_url=None, previous_value=None):
-		calls['previous_value'] = previous_value
-		page.url = 'https://agentrouter.org/console'
-		return True
-
-	async def fake_verify_browser_login(page, console_url, timeout_ms):
-		return None
-
-	monkeypatch.setattr(checkin, 'launch_login_context', fake_launch_login_context)
-	monkeypatch.setattr(checkin, 'prepare_browser_page', fake_prepare_browser_page)
-	monkeypatch.setattr(checkin, 'navigate_login_page', fake_navigate_login_page)
-	monkeypatch.setattr(checkin, 'click_github_login_entry', fake_click_github_login_entry)
-	monkeypatch.setattr(checkin, 'get_session_cookie_value', fake_get_session_cookie_value, raising=False)
-	monkeypatch.setattr(checkin, 'wait_for_session_cookie', fake_wait_for_session_cookie, raising=False)
-	monkeypatch.setattr(checkin, 'verify_browser_login', fake_verify_browser_login)
-	settings = BrowserLoginSettings(
-		headless=True,
-		humanize=True,
-		wait_timeout_ms=60_000,
-		profile_dir=Path('/tmp') / 'unused',
-		cloakbrowser_binary_path=None,
-		persist_profile=True,
-		browser_profile='profile_main',
-	)
-	provider = ProviderConfig(
-		name='agentrouter',
-		domain='https://agentrouter.org',
-		github_auth_path='/api/oauth/github',
-	)
-
-	result = await checkin.perform_github_browser_login('profile_main', provider, 'agentrouter', settings)
-
-	assert result == checkin.BrowserLoginResult(
-		cookies={'session': 'new-session'},
-		api_user=None,
-		user_profile=None,
-	)
-	assert (
-		'https://github.com/login/oauth/authorize?client_id=github-client-id&state=oauth-state&scope=user%3Aemail'
-		in context.page.urls
-	)
-	assert context.page.wait_for_url_timeouts == [3_000]
-	assert calls['previous_value'] == 'oauth-state-session'
-	assert context.closed is True
+async def test_failed_oauth_restores_only_provider_session_and_user(monkeypatch):
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	page, context = MagicMock(), AsyncMock()
+	page.is_closed.return_value = False
+	page.evaluate = AsyncMock(side_effect=['previous-user', None, None])
+	previous = {'name': 'session', 'domain': 'agentrouter.org', 'path': '/', 'value': 'original'}
+	context.cookies.return_value = [previous, {'name': 'unrelated', 'value': 'keep'}]
+	monkeypatch.setattr(checkin, '_open_storage_document', AsyncMock())
+	with pytest.raises(checkin.CheckinDeferred):
+		async with checkin.fresh_provider_session(context, page, provider):
+			raise checkin.CheckinDeferred('429')
+	context.cookies.assert_awaited_once_with(provider.domain)
+	context.clear_cookies.assert_awaited_once_with(name='session', domain='agentrouter.org', path='/')
+	context.add_cookies.assert_awaited_once_with([previous])
+	assert page.evaluate.await_args.args[1] == 'previous-user'
 
 
 @pytest.mark.asyncio
@@ -548,69 +337,83 @@ async def test_check_in_account_does_not_expire_profile_on_transient_login_failu
 	assert not is_profile_expired('agentrouter', 'profile_main', profile_root=profile_root)
 
 
-@pytest.mark.asyncio
-async def test_direct_github_login_waits_until_github_profile_page(monkeypatch, tmp_path):
-	class FakeContext:
-		def __init__(self):
-			self.cookies_calls = 0
-			self.closed = False
-			self.page = FakePage()
+@pytest.mark.parametrize('flow', ['remembered', 'approval', 'two_factor', 'retry', 'cancel', 'no_session'])
+async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeypatch, tmp_path, flow):
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	callback = provider.domain + provider.github_auth_path
+	self_url = provider.domain + provider.user_info_path
+	listeners, tab_listeners = {}, {}
+	page, context = MagicMock(), MagicMock()
+	page.once.side_effect = tab_listeners.__setitem__
+	context.on.side_effect = context.once.side_effect = listeners.__setitem__
+	context.close = AsyncMock()
+	context.new_page = AsyncMock(return_value=page)
+	launched = asyncio.Event()
+	settings = BrowserLoginSettings(False, False, 1000, tmp_path, None, True, 'llj')
 
-		async def new_page(self):
-			return self.page
+	async def respond(url, payload):
+		await listeners['response'](SimpleNamespace(url=url, status=200, request=SimpleNamespace(method='GET'), json=AsyncMock(return_value=payload)))
 
-		async def cookies(self, url=None):
-			self.cookies_calls += 1
-			if self.cookies_calls == 1:
-				return [{'name': 'logged_in', 'value': 'no'}]
-			return [
-				{'name': 'logged_in', 'value': 'yes'},
-				{'name': 'user_session', 'value': 'github-session'},
-			]
+	identity = {'success': True, 'data': {'id': 42, 'access_token': 'not-for-storage'}}
 
-		async def close(self):
-			self.closed = True
+	async def navigate(url, **kwargs):
+		page.url = url
+		if flow == 'remembered':
+			await respond(callback, identity)
+			page.url = provider.domain + '/console'
+		launched.set()
 
-	class FakePage:
-		def __init__(self):
-			self.urls = []
-			self.url = 'about:blank'
+	page.goto = AsyncMock(side_effect=navigate)
+	entry_started = asyncio.Event()
 
-		async def goto(self, url, **kwargs):
-			self.urls.append((url, kwargs))
-			self.url = 'https://github.com/sessions/two-factor'
+	async def select_github(*args, **kwargs):
+		entry_started.set()
+		if flow == 'cancel':
+			# Closing the window while the login-entry search is still running
+			# must also return control to the CLI immediately.
+			await asyncio.Event().wait()
+		return True
 
-	context = FakeContext()
-	calls = {}
-
-	async def fake_launch_login_context(settings, *, use_proxy):
-		calls['launch'] = (settings.profile_dir, use_proxy)
-		return context
-
-	async def fake_prepare_browser_page(page):
-		calls['prepared'] = page
-
-	async def fake_sleep(seconds):
-		calls['sleep'] = seconds
-		context.page.url = 'https://github.com/settings/profile'
-
-	monkeypatch.setattr(checkin, 'launch_login_context', fake_launch_login_context)
-	monkeypatch.setattr(checkin, 'prepare_browser_page', fake_prepare_browser_page)
-	monkeypatch.setattr(checkin.asyncio, 'sleep', fake_sleep)
-	settings = BrowserLoginSettings(
-		headless=False,
-		humanize=True,
-		wait_timeout_ms=60_000,
-		profile_dir=tmp_path / 'agentrouter' / 'profile_main',
-		cloakbrowser_binary_path=None,
-		persist_profile=True,
-		browser_profile='profile_main',
-	)
-
-	result = await checkin.perform_direct_github_login('profile_main', 'agentrouter', settings, use_proxy=True)
-
-	assert result == checkin.BrowserLoginResult(cookies={'logged_in': 'yes', 'user_session': 'github-session'})
-	assert calls['launch'] == (settings.profile_dir, True)
-	assert context.page.urls[0][0] == 'https://github.com/settings/profile'
-	assert context.cookies_calls == 2
-	assert context.closed is True
+	click = AsyncMock(side_effect=select_github)
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	monkeypatch.setattr(checkin, 'prepare_browser_page', AsyncMock())
+	monkeypatch.setattr(checkin, 'fresh_provider_session', lambda *args: nullcontext())
+	monkeypatch.setattr(checkin, 'click_github_login_entry', click)
+	monkeypatch.setattr(checkin, 'wait_for_session_cookie', AsyncMock(return_value=flow != 'no_session'))
+	task = asyncio.create_task(checkin.perform_github_browser_login('llj', provider, 'agentrouter', settings, interactive=True))
+	await asyncio.wait_for(launched.wait(), 1)
+	if flow != 'remembered':
+		await asyncio.wait_for(entry_started.wait(), 1)
+		click.assert_awaited_once()
+		# Navigation, a pre-existing self response, and closing the GitHub popup are insufficient.
+		popup, popup_listeners = MagicMock(), {}
+		popup.once.side_effect = popup_listeners.__setitem__
+		listeners['page'](popup)
+		await respond('https://github.com/login/oauth/authorize', identity)
+		await respond(self_url, identity)
+		await respond('https://wrong.example/api/oauth/github', identity)
+		popup_listeners['close']()
+		assert not task.done()
+		context.close.assert_not_awaited()
+		if flow == 'cancel':
+			tab_listeners['close']()
+		else:
+			if flow == 'retry':
+				await respond(callback, {'success': False})
+				await respond(self_url, identity)
+				assert not task.done()
+			if flow == 'two_factor':
+				await respond(callback, {'success': True, 'data': {}})
+				assert not task.done()
+				await respond(self_url, identity)
+			else:
+				await respond(callback, identity)
+	else:
+		click.assert_not_awaited()
+	result = await asyncio.wait_for(task, 1)
+	context.close.assert_awaited_once()
+	if flow in ('cancel', 'no_session'):
+		assert result is None
+	else:
+		assert result.api_user == '42'
+		assert result.user_profile == {'id': 42}

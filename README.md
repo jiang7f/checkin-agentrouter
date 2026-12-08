@@ -8,9 +8,9 @@ English summary: Local AgentRouter daily check-in automation with multi-account 
 
 - 多个 AgentRouter 账号并行执行
 - 每个账号独立保存 GitHub 登录状态
-- 每次重新 GitHub OAuth，可靠触发每日签到
+- 官网确认本次 GitHub OAuth 身份后记录签到
 - 签到前、签到后余额分别重试，不因余额查询失败重复 OAuth
-- 余额接口返回 HTML 或 HTTP 403 时，自动在独立后台浏览器中查询，同一轮后续查询复用该方式；只接受当前 API 返回且账号 ID 匹配的余额
+- 使用保存的会话查询余额，也会读取本次 OAuth 后官网控制台返回的余额。只接受账号 ID 匹配的实时数据，支持真实的零余额
 - 交互终端使用实时多账号进度条
 - 非交互终端使用普通逐行日志，适合 `launchd` 和日志文件
 - 飞书通知余额、签到增量和失败原因
@@ -77,7 +77,7 @@ curl -I --proxy http://127.0.0.1:7890 https://agentrouter.org
 uv run python checkin.py add main
 ```
 
-浏览器打开后，在该浏览器中完成 GitHub 登录。需要二次验证时也在同一窗口完成。脚本确认登录成功后会保存该账号，并把 `main` 写入 `.env`。
+每个账号只运行一次 `add <名称>` 即可完成绑定。已有账号会复用该名称的浏览器资料。GitHub 可能直接返回 AgentRouter，也可能要求登录、授权或双重验证，按窗口提示操作即可。收到 AgentRouter 的成功回调并确认登录会话后，临时绑定窗口会自动关闭，终端显示 `[SUCCESS]`。
 
 `main` 只是本地显示名称，不需要与 GitHub 用户名相同。添加第二个账号时，要在新窗口中确认登录的是目标 GitHub 账号。
 
@@ -122,6 +122,7 @@ uv run python checkin.py
 checkin-agentrouter
 checkin-agentrouter add <name>
 checkin-agentrouter list
+checkin-agentrouter balance [name]
 checkin-agentrouter delete <name>
 ```
 
@@ -147,9 +148,9 @@ export PATH="$HOME/.local/bin:$PATH"
 ## 签到流程
 
 1. 查询签到前余额，最多 3 次。
-2. 重新 GitHub OAuth 登录并触发签到，最多 6 次。
+2. 使用官网 GitHub 登录入口，等服务端确认本次授权和账号身份后记录签到。需要人工验证时提示该账号的 `add` 命令。官网返回 HTTP 429 时，同一次运行的账号遵守服务端给出的等待时间。
 3. 查询签到后余额，最多 3 次。余额查询失败不会重新 OAuth。
-4. 签到前后余额都可用时计算 `本次签到+xx`，否则只显示当前余额。
+4. 两次余额均为实时读数时计算签到前后的额度变化。官网暂时无法提供余额且本机有历史记录时，显示上次核实的金额和时间。
 
 ## 并发和优先级
 
@@ -218,7 +219,8 @@ checkin-agentrouter delete main
 
 | 状态 | 含义 |
 | --- | --- |
-| `valid` | GitHub 登录有效，可以正常签到 |
+| `valid` | 最近一次绑定或授权成功 |
+| `verification_required` | 运行 `checkin-agentrouter add <name>`，在已有账号的窗口中完成 GitHub 要求的验证 |
 | `expired` | GitHub 登录已失效，需要重新执行 `add` |
 | `saved` | 本地账号数据存在 |
 | `configured` | 账号名称已写入 `.env` |
@@ -326,7 +328,9 @@ checkin-agentrouter add <name>
 
 ### 显示签到成功，但余额获取失败
 
-OAuth 已经成功，签到仍然成立。失败的是签到后余额查询，脚本会最多重试 3 次，不会再次 OAuth。接口返回 HTML 或 HTTP 403 时会切换到后台浏览器，让验证页面和余额请求使用同一浏览器上下文；不会把登录缓存中的余额作为新查询结果。
+可以随时运行 `checkin-agentrouter balance` 查询全部账号，或运行 `checkin-agentrouter balance main` 查询指定账号。查询只读，也不发送通知。若会话请求返回网页，脚本检查已绑定账号的控制台。官网有时对余额请求返回 HTTP 200 的验证网页，控制台可能同时显示占位的 $0.00。此时命令提示实时余额不可用，并注明上次核实金额和时间（如有）。只读查询以非零退出码表示仍有账号未读到实时余额。
+
+需要只在终端查看完整签到结果时，运行 `checkin-agentrouter --no-notify`。
 
 ### 没有显示“本次签到 +25”
 
@@ -377,6 +381,7 @@ Python 包版本和 Chromium 内核版本是两回事。CloakBrowser 0.6.5 在�
 - `.browser_profiles/`
 - `last_sessions.json`
 - `balance_hash.txt`
+- `balance_history.sqlite3`（按官网和账号身份记录最近一次确认的余额与时间）
 - `checkin_screenshots/`
 - `.venv/`
 - coverage 和缓存目录

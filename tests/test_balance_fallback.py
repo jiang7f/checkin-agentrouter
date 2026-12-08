@@ -1,79 +1,204 @@
-from unittest.mock import AsyncMock
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
 import checkin
-from utils.config import AccountConfig, ProviderConfig
+from utils.browser import BrowserLoginSettings, verify_browser_login
+from utils.config import AccountConfig, AppConfig, ProviderConfig
+
+URL = 'https://agentrouter.org/api/user/self'
 
 
-@pytest.fixture(autouse=True)
-def reset_fallback():
-	checkin._browser_balance_domains.clear()
-	yield
-	checkin._browser_balance_domains.clear()
-
-
-@pytest.mark.parametrize('status,body', [(200, '<html>verification</html>'), (403, 'Forbidden')])
-def test_html_or_blocked_api_requests_browser_fallback(status, body):
+@pytest.mark.parametrize('status,body', [(200, '<html>Sign in</html>'), (403, 'Forbidden'), (401, 'Expired')])
+def test_unavailable_http_balance_uses_the_account_dashboard(status, body):
 	with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(status, text=body))) as client:
-		result = checkin.get_user_info(client, {}, 'https://agentrouter.org/api/user/self')
-	assert not result['success'] and result['browser_required']
-
-
-def test_unauthorized_response_does_not_trigger_browser_fallback():
-	with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(401))) as client:
-		result = checkin.get_user_info(client, {}, 'https://agentrouter.org/api/user/self')
-	assert not result['success'] and not result.get('browser_required')
+		result = checkin.get_user_info(client, {}, URL, '1')
+	assert not result['success'] and result['use_dashboard']
 
 
 @pytest.mark.parametrize('profile', [
 	{'id': 2, 'quota': 500000, 'used_quota': 0},
-	{'id': 1, 'quota': float('nan'), 'used_quota': 0},
-	{'id': 1, 'quota': float('inf'), 'used_quota': 0},
+	{'id': 1, 'quota': 'NaN', 'used_quota': 0},
+	{'id': 1, 'quota': 'Infinity', 'used_quota': 0},
 	{'id': 1, 'quota': -1, 'used_quota': 0},
 	{'id': 1, 'quota': 500000},
+	{'id': 1, 'quota': True, 'used_quota': 0},
 ])
-def test_fallback_rejects_wrong_account_or_invalid_balance(profile):
-	assert checkin.live_browser_balance({'success': True, 'data': profile}, '1') is None
+def test_direct_api_rejects_wrong_account_or_invalid_balance(profile):
+	payload = {'success': True, 'data': profile}
+	with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+		assert not checkin.get_user_info(client, {}, URL, '1')['success']
 
 
-def test_live_zero_balance_is_valid_but_cached_zero_placeholder_is_not():
+def test_live_zero_balance_is_valid_but_cached_zero_is_not_a_reading():
 	profile = {'id': 1, 'quota': 0, 'used_quota': 0}
-	live = checkin.live_browser_balance({'success': True, 'data': profile}, '1')
-	assert checkin.user_info_has_balance(live)
-	assert checkin.user_info_from_browser_profile(profile) is None
+	assert checkin.user_info_has_balance(checkin.parse_live_balance({'success': True, 'data': profile}, '1'))
+	assert not checkin.user_info_has_balance({'success': True, 'quota': 0, 'used_quota': 0})
 
 
-@pytest.mark.asyncio
-async def test_html_switches_remaining_accounts_to_browser_and_preserves_sessions(monkeypatch):
-	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org', sign_in_path=None)
-	account = AccountConfig(name='one', cookies=None, api_user='1')
-	prepare = AsyncMock(return_value={'session': 'first'})
-	http_calls = []
-	def http(*args, **kwargs):
-		http_calls.append(args)
-		return {'success': False, 'browser_required': True}
-	browser = AsyncMock(return_value={'success': True, 'quota': 10, 'used_quota': 5})
-	monkeypatch.setattr(checkin, 'prepare_cookies', prepare)
+async def test_dashboard_fallback_is_per_account_and_uses_its_own_saved_profile(monkeypatch):
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	def http(cookies, *args, **kwargs):
+		if cookies['session'] == 'a':
+			return {'success': False, 'error': 'HTML', 'use_dashboard': True}
+		return {'success': True, 'quota': 12}
+	dashboard = AsyncMock(return_value={'success': True, 'quota': 5})
 	monkeypatch.setattr(checkin, 'run_user_info_request', http)
-	monkeypatch.setattr(checkin, 'run_browser_user_info_request', browser)
-	for name, value, user in [('one', 'first', '1'), ('two', 'second', '2')]:
-		result = await checkin.query_session_user_info(account, name, provider, {'session': value}, user)
-		assert result['quota'] == 10
-	assert prepare.await_count == len(http_calls) == 1
-	assert [c.args[2:] for c in browser.await_args_list] == [({'session': 'first'}, '1'), ({'session': 'second'}, '2')]
+	monkeypatch.setattr(checkin, 'read_saved_dashboard_balance', dashboard)
+	for name, user, expected in [('a', '1', 5), ('b', '2', 12)]:
+		account = AccountConfig(name=name, cookies=None, github_browser=True, browser_profile=name+'-profile')
+		result = await checkin.query_session_user_info(account, name, provider, {'session': name}, user)
+		assert result['quota'] == expected
+	dashboard.assert_awaited_once_with('a', provider, 'a-profile', '1')
 
 
-@pytest.mark.asyncio
-async def test_browser_closes_on_navigation_failure_without_repeating_login(monkeypatch):
-	page = AsyncMock()
-	page.goto.side_effect = TimeoutError('private-cookie-must-not-appear')
-	context = AsyncMock()
+async def test_dashboard_failure_closes_only_its_context(monkeypatch, tmp_path):
+	page, context = MagicMock(), AsyncMock()
+	page.goto = AsyncMock(side_effect=TimeoutError('must-not-be-logged'))
+	page.expect_response.return_value = MagicMock()
 	context.new_page.return_value = page
-	browser = AsyncMock()
-	browser.new_context.return_value = context
-	monkeypatch.setattr(checkin, 'launch_async', AsyncMock(return_value=browser))
-	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org', sign_in_path=None)
-	assert await checkin.run_browser_user_info_request('one', provider, {'session': 'secret'}, '1') is None
-	browser.close.assert_awaited_once()
+	settings = BrowserLoginSettings(True, False, 1000, tmp_path, None, True, 'test')
+	monkeypatch.setattr(checkin, 'load_browser_login_settings', lambda *args, **kwargs: settings)
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	result = await checkin.read_saved_dashboard_balance('test', provider, 'test', '1')
+	assert not result['success'] and 'TimeoutError' in result['error']
+	assert 'must-not-be-logged' not in result['error']
+	context.close.assert_awaited_once()
+
+
+async def test_login_captures_delayed_live_balance_and_ignores_cached_and_foreign_data(monkeypatch):
+	page = MagicMock()
+	listeners = {}
+	page.on.side_effect = listeners.__setitem__
+	def response(url, data, method='GET'):
+		return SimpleNamespace(url=url, request=SimpleNamespace(method=method), status=200,
+			json=AsyncMock(return_value={'success': True, 'data': data}))
+	cached = {'id': 5, 'quota': 99999999, 'used_quota': 1}
+	live = {'id': 5, 'quota': 0, 'used_quota': 0}
+	deliveries = []
+	async def deliver():
+		await asyncio.sleep(0)
+		for url, method in [('https://wrong.example/api/user/self', 'GET'), (URL+'/extra', 'GET'), (URL, 'POST')]:
+			await listeners['response'](response(url, cached, method))
+		await listeners['response'](response(URL, live))
+	async def navigate(*args, **kwargs):
+		deliveries.append(asyncio.create_task(deliver()))
+	page.goto = AsyncMock(side_effect=navigate)
+	page.evaluate = AsyncMock(return_value=cached)
+	observed = []
+	def collect(profile):
+		observed.append(profile)
+		return True
+	assert await verify_browser_login(page, 'https://agentrouter.org/console', 1500, on_live_profile=collect) == live
+	await asyncio.gather(*deliveries)
+	assert observed == [live]
+	balance = checkin.parse_live_balance({'success': True, 'data': observed[0]}, '5')
+	login = checkin.BrowserLoginResult({'session': 'x'}, '5', live_balance=balance)
+	query = AsyncMock()
+	monkeypatch.setattr(checkin, 'query_session_user_info', query)
+	assert await checkin.query_post_login_balance(None, 'test', None, login) == balance
+	query.assert_not_awaited()
+
+
+async def test_balance_command_does_not_run_oauth_or_read_an_old_bound_identity(monkeypatch, capsys):
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	a = AccountConfig(name='chosen', cookies=None, provider='agentrouter', github_browser=True)
+	b = AccountConfig(name='other', cookies=None, provider='agentrouter', github_browser=True)
+	monkeypatch.setattr(checkin.AppConfig, 'load_from_env', lambda: AppConfig({'agentrouter': provider}))
+	monkeypatch.setattr(checkin, 'load_all_accounts', lambda: [a, b])
+	monkeypatch.setattr(checkin, 'read_profile_marker', lambda *a, **kw: {'api_user': '2'})
+	monkeypatch.setattr(checkin, 'load_last_session', lambda n: {'cookies': {'session': 'old'}, 'api_user': '1'})
+	query = AsyncMock(return_value={'success': True, 'quota': 1, 'used_quota': 9})
+	monkeypatch.setattr(checkin, 'query_session_user_info', query)
+	assert await checkin.show_balances('chosen') == 0
+	query.assert_awaited_once_with(a, 'chosen', provider, None, '2')
+	assert '余额 $1.00' in capsys.readouterr().out
+
+
+async def test_dashboard_redirect_to_login_finishes_without_waiting_for_balance(monkeypatch, tmp_path):
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	page, context, listeners = MagicMock(), AsyncMock(), {}
+	page.on.side_effect = listeners.__setitem__
+	async def redirect(*args, **kwargs):
+		page.main_frame.url = provider.domain + '/login'
+		listeners['framenavigated'](page.main_frame)
+		return SimpleNamespace(status=200)
+	page.goto = AsyncMock(side_effect=redirect)
+	context.new_page.return_value = page
+	settings = BrowserLoginSettings(True, False, 1000, tmp_path, None, True, 'chosen')
+	monkeypatch.setattr(checkin, 'load_browser_login_settings', lambda *a, **kw: settings)
+	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	result = await asyncio.wait_for(checkin.read_saved_dashboard_balance('chosen', provider, 'chosen', '9'), 1)
+	assert result['retryable'] is False and '登录页' in result['error']
+	context.close.assert_awaited_once()
+
+
+async def test_http_rate_limit_stops_other_accounts_and_does_not_open_browser(monkeypatch):
+	provider = ProviderConfig(name='test', domain='https://example.org')
+	account = AccountConfig(name='a', cookies=None, github_browser=True)
+	def limited(*args, **kwargs):
+		with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(429, headers={'Retry-After': '90'}))) as client:
+			return checkin.get_user_info(client, {}, provider.domain + provider.user_info_path, '3')
+	dashboard = AsyncMock()
+	from unittest.mock import Mock
+	call = Mock(side_effect=limited)
+	monkeypatch.setattr(checkin, 'run_user_info_request', call)
+	monkeypatch.setattr(checkin, 'read_saved_dashboard_balance', dashboard)
+	token = checkin.cooldowns.set({})
+	try:
+		for name in ('first', 'second'):
+			result = await checkin.query_session_user_info(account, name, provider, {'session': 'x'}, '3')
+			assert not result['retryable'] and '429' in result['error']
+		assert call.call_count == 1
+		settings = BrowserLoginSettings(True, False, 1000, None, None, False, 'second')
+		with pytest.raises(checkin.CheckinDeferred, match='90 秒'):
+			await checkin.perform_github_browser_login('second', provider, provider.name, settings)
+	finally:
+		checkin.cooldowns.reset(token)
+	dashboard.assert_not_awaited()
+
+
+async def test_cached_balance_is_timestamped_scoped_and_never_counted_as_live(monkeypatch, capsys):
+	from datetime import datetime, timezone
+
+	from utils import balance_history
+	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
+	account = AccountConfig(name='chosen', provider='agentrouter', cookies=None, github_browser=True)
+	new = datetime(2026, 1, 5, tzinfo=timezone.utc)
+	old = datetime(2026, 1, 4, tzinfo=timezone.utc)
+	def reading(amount):
+		return {'_live_balance': True, 'quota': amount, 'used_quota': 7}
+	balance_history.remember(provider.domain, '99', reading(45), observed_at=new)
+	balance_history.remember(provider.domain, '99', reading(20), observed_at=old)
+	balance_history.remember(provider.domain, '12', reading(300), observed_at=new)
+	monkeypatch.setattr(checkin.AppConfig, 'load_from_env', lambda: AppConfig({'agentrouter': provider}))
+	monkeypatch.setattr(checkin, 'load_all_accounts', lambda: [account])
+	monkeypatch.setattr(checkin, 'read_profile_marker', lambda *a, **k: {'api_user': '99'})
+	monkeypatch.setattr(checkin, 'load_last_session', lambda *a: None)
+	monkeypatch.setattr(checkin, 'query_session_user_info', AsyncMock(return_value={'success': False, 'error': '验证网页'}))
+	assert await checkin.show_balances() == 1
+	output = capsys.readouterr().out
+	assert '上次核实 $45.00' in output and '2026-01-' in output and '300' not in output and '[OK]' not in output
+	balance_history.forget(provider.domain, '99')
+	assert balance_history.last_reading(provider.domain, '99') is None
+	assert balance_history.last_reading(provider.domain, '12')['quota'] == 300
+
+
+def test_retry_after_supports_http_date_and_invalid_header():
+	from datetime import datetime, timedelta, timezone
+	from email.utils import format_datetime
+
+	from utils.rate_limit import retry_after_seconds
+	header = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120), usegmt=True)
+	assert 119 <= retry_after_seconds(header) <= 120
+	assert retry_after_seconds('not-a-date') == 60
+
+
+def test_balance_verification_document_does_not_start_another_dashboard():
+	with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, html='<title>Human verification</title>'))) as client:
+		result = checkin.get_user_info(client, {}, URL, '5')
+	assert not result.get('use_dashboard') and not result['retryable'] and '网页验证' in result['error']

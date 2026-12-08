@@ -16,7 +16,7 @@ def validate_profile_name(name: str) -> str:
 	cleaned = name.strip()
 	if not cleaned:
 		raise ValueError('Profile name cannot be empty')
-	if not PROFILE_NAME_PATTERN.fullmatch(cleaned):
+	if cleaned in {'.', '..'} or not PROFILE_NAME_PATTERN.fullmatch(cleaned):
 		raise ValueError('Profile name can only contain letters, numbers, dot, underscore, and hyphen')
 	return cleaned
 
@@ -90,20 +90,25 @@ def mark_profile_verified(
 	return marker_path
 
 
-def mark_profile_expired(
+def set_profile_status(
 	provider: str,
 	profile_name: str,
+	status: str,
 	*,
 	profile_root: Path | None = None,
 ) -> Path:
 	marker = read_profile_marker(provider, profile_name, profile_root=profile_root)
-	marker['status'] = 'expired'
+	marker['status'] = status
 	return mark_profile_verified(
 		provider,
 		profile_name,
 		json.dumps(marker, ensure_ascii=False, separators=(',', ':')),
 		profile_root=profile_root,
 	)
+
+
+def mark_profile_expired(provider: str, profile_name: str, *, profile_root: Path | None = None) -> Path:
+	return set_profile_status(provider, profile_name, 'expired', profile_root=profile_root)
 
 
 def mark_profile_valid(
@@ -112,17 +117,10 @@ def mark_profile_valid(
 	*,
 	profile_root: Path | None = None,
 ) -> Path:
-	marker = read_profile_marker(provider, profile_name, profile_root=profile_root)
-	marker['status'] = 'valid'
-	return mark_profile_verified(
-		provider,
-		profile_name,
-		json.dumps(marker, ensure_ascii=False, separators=(',', ':')),
-		profile_root=profile_root,
-	)
+	return set_profile_status(provider, profile_name, 'valid', profile_root=profile_root)
 
 
-def mark_profile_dir_valid(profile_dir: Path) -> Path:
+def mark_profile_dir_valid(profile_dir: Path, *, api_user: str | None = None) -> Path:
 	marker_path = profile_dir / PROFILE_MARKER_FILE
 	marker = {}
 	if marker_path.exists():
@@ -133,6 +131,8 @@ def mark_profile_dir_valid(profile_dir: Path) -> Path:
 		except json.JSONDecodeError:
 			pass
 	marker['status'] = 'valid'
+	if api_user:
+		marker['api_user'] = api_user
 	marker_path.parent.mkdir(parents=True, exist_ok=True)
 	marker_path.write_text(json.dumps(marker, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
 	return marker_path

@@ -239,18 +239,6 @@ async def test_github_browser_checkin_queries_with_new_session_even_when_browser
 	assert saved == {'account_name': 'profile_main', 'cookies': {'session': 'new-session'}, 'api_user': 'new-user'}
 
 
-def test_browser_user_profile_rejects_zero_quota_placeholder():
-	result = checkin.user_info_from_browser_profile(
-		{
-			'id': 123456,
-			'quota': 0,
-			'used_quota': 0,
-		}
-	)
-
-	assert result is None
-
-
 @pytest.mark.asyncio
 async def test_github_browser_checkin_does_not_repeat_oauth_when_post_balance_is_unavailable(monkeypatch):
 	account = AccountConfig(
@@ -304,14 +292,14 @@ async def test_github_browser_checkin_does_not_repeat_oauth_when_post_balance_is
 	result = await checkin.check_in_account_with_retries(account, 0, app_config)
 
 	assert result == (True, None, None)
-	assert calls == {'login': 1, 'prepare': 3, 'user_info': 3}
+	assert calls == {'login': 1, 'prepare': 0, 'user_info': 3}
 	assert request_cookies == [
-		{'session': 'new-session', 'acw_tc': 'waf-1'},
-		{'session': 'new-session', 'acw_tc': 'waf-2'},
-		{'session': 'new-session', 'acw_tc': 'waf-3'},
+		{'session': 'new-session'},
+		{'session': 'new-session'},
+		{'session': 'new-session'},
 	]
 	assert sleeps == [1, 1]
-	assert saved == {}
+	assert saved == {'account_name': 'profile_main', 'cookies': {'session': 'new-session'}, 'api_user': 'new-user'}
 
 
 @pytest.mark.asyncio
@@ -382,15 +370,15 @@ async def test_post_login_balance_retries_three_times_with_new_session(monkeypat
 		(3, '查询签到后余额 3/3'),
 	]
 	assert request_cookies == [
-		{'acw_tc': 'waf-1', 'session': 'new-session'},
-		{'acw_tc': 'waf-2', 'session': 'new-session'},
-		{'acw_tc': 'waf-3', 'session': 'new-session'},
+		{'session': 'new-session'},
+		{'session': 'new-session'},
+		{'session': 'new-session'},
 	]
 	assert sleeps == [1, 1]
 
 
 @pytest.mark.asyncio
-async def test_github_checkin_reuses_live_before_balance_after_same_day_checkin(monkeypatch):
+async def test_before_balance_is_never_presented_as_an_unverified_after_balance(monkeypatch):
 	account = AccountConfig(
 		name='profile_main',
 		provider='agentrouter',
@@ -431,12 +419,7 @@ async def test_github_checkin_reuses_live_before_balance_after_same_day_checkin(
 
 	assert result[0] is True
 	assert result[1] == before
-	assert result[2] == {
-		'success': True,
-		'quota': 226.23,
-		'used_quota': 23.77,
-		'display': ':money: Current balance: $226.23, Used: $23.77',
-	}
+	assert result[2] is None
 
 
 @pytest.mark.asyncio
@@ -516,15 +499,12 @@ async def test_previous_balance_gate_serializes_cookie_queries(monkeypatch):
 	active = 0
 	max_active = 0
 
-	async def fake_prepare_cookies(account_name, provider_config, user_cookies):
+	async def fake_query(*args):
 		nonlocal active, max_active
 		active += 1
 		max_active = max(max_active, active)
 		await asyncio.sleep(0.01)
 		active -= 1
-		return user_cookies
-
-	def fake_run_user_info_request(*args, **kwargs):
 		return {'success': True, 'quota': 25.0, 'used_quota': 200.0}
 
 	monkeypatch.setattr(
@@ -532,8 +512,7 @@ async def test_previous_balance_gate_serializes_cookie_queries(monkeypatch):
 		'load_last_session',
 		lambda account_name: {'cookies': {'session': f'session-{account_name}'}, 'api_user': account_name},
 	)
-	monkeypatch.setattr(checkin, 'prepare_cookies', fake_prepare_cookies)
-	monkeypatch.setattr(checkin, 'run_user_info_request', fake_run_user_info_request)
+	monkeypatch.setattr(checkin, 'query_session_user_info', fake_query)
 	token = checkin._balance_query_gate.set(checkin._BalanceQueryGate())
 	try:
 		results = await asyncio.gather(
@@ -670,8 +649,8 @@ async def test_github_browser_first_checkin_has_no_before_balance(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_before_balance_query_prepends_waf_cookies(monkeypatch):
-	"""provider 需要 WAF cookie 时，签到前查询要用补齐 WAF 后的 cookie，而非裸 session。"""
+async def test_before_balance_uses_saved_session_directly(monkeypatch):
+	"""余额接口可以直接读取已保存会话。"""
 	account = AccountConfig(
 		name='profile_main',
 		provider='agentrouter',
@@ -722,12 +701,12 @@ async def test_before_balance_query_prepends_waf_cookies(monkeypatch):
 	result = await checkin.check_in_account(account, 0, app_config)
 
 	assert result[0] is True
-	assert before_calls == [{'acw_tc': 'waf-token', 'session': 'old-session'}]
+	assert before_calls == [{'session': 'old-session'}]
 
 
 @pytest.mark.asyncio
-async def test_before_balance_skipped_when_waf_cookies_unavailable(monkeypatch):
-	"""WAF cookie 补不齐时跳过签到前查询，reward 不显示（result[1] 为 None）。"""
+async def test_rejected_previous_balance_does_not_block_fresh_oauth(monkeypatch):
+	"""旧会话读不到余额时仍允许用新会话完成签到。"""
 	account = AccountConfig(
 		name='profile_main',
 		provider='agentrouter',
@@ -759,7 +738,8 @@ async def test_before_balance_skipped_when_waf_cookies_unavailable(monkeypatch):
 		)
 
 	def fake_run_user_info_request(cookies, account_arg, account_name, provider_config, *, api_user_override=None, use_proxy=False):
-		assert cookies.get('session') != 'old-session', 'before query must be skipped when WAF cookies unavailable'
+		if cookies['session'] == 'old-session':
+			return {'success': False, 'error': 'invalid', 'retryable': False}
 		return {'success': True, 'quota': 125.0, 'used_quota': 50.0}
 
 	monkeypatch.setattr(

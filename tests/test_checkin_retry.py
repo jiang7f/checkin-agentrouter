@@ -110,7 +110,8 @@ async def test_github_checkin_retries_reuse_one_previous_balance_query(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_github_checkin_stops_retrying_when_profile_requires_login(monkeypatch):
+@pytest.mark.parametrize('profile_status', ['expired', 'verification_required'])
+async def test_github_checkin_stops_retrying_when_manual_action_is_required(monkeypatch, profile_status):
 	class FakeGithubAccount(FakeAccount):
 		provider = 'agentrouter'
 		browser_profile = 'profile_main'
@@ -121,7 +122,7 @@ async def test_github_checkin_stops_retrying_when_profile_requires_login(monkeyp
 	attempts = []
 
 	async def fake_query_previous_session_balance(account, account_index, app_config, *, max_attempts=3):
-		return None
+		pytest.fail('A known manual verification must not start a balance query')
 
 	async def fake_check_in_account(account, account_index, app_config, **kwargs):
 		attempts.append(account_index)
@@ -129,9 +130,9 @@ async def test_github_checkin_stops_retrying_when_profile_requires_login(monkeyp
 
 	monkeypatch.setattr(checkin, 'query_previous_session_balance', fake_query_previous_session_balance)
 	monkeypatch.setattr(checkin, 'check_in_account', fake_check_in_account)
-	monkeypatch.setattr(checkin, 'get_profile_status', lambda *args, **kwargs: 'expired')
+	monkeypatch.setattr(checkin, 'get_profile_status', lambda *args, **kwargs: profile_status)
 
 	result = await checkin.check_in_account_with_retries(FakeGithubAccount(), 0, object(), max_retries=5)
 
 	assert result == (False, None, None)
-	assert attempts == [0]
+	assert attempts == []

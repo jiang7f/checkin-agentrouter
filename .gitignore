@@ -12,6 +12,7 @@ __pycache__
 coverage.xml
 htmlcov
 balance_hash.txt
+balance_history.sqlite3*
 last_sessions.json
 .browser_profiles
 checkin_screenshots

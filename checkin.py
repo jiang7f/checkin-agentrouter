@@ -13,9 +13,10 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.markup import escape
@@ -348,19 +349,21 @@ def _print_exceptional_account_logs(
 				_real_stdout.write(f'{log.prefix}{line}\n')
 			_real_stdout.flush()
 
+
 import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 load_dotenv(Path.cwd() / '.env')
 
+from utils import balance_history
 from utils.browser import (
 	BrowserLoginResult,
 	click_github_login_entry,
 	confirm_github_oauth,
-	get_session_cookie_value,
 	has_session_cookie,
 	is_logged_in,
+	is_user_info_response,
 	launch_login_context,
 	load_browser_login_settings,
 	login_with_email_form,
@@ -382,20 +385,19 @@ from utils.profiles import (
 	is_profile_dir_verified,
 	list_profile_names,
 	mark_profile_dir_valid,
-	mark_profile_expired,
 	mark_profile_verified,
+	read_profile_marker,
+	set_profile_status,
 	validate_profile_name,
 )
 from utils.proxy import get_playwright_proxy, get_proxy_server
+from utils.rate_limit import CheckinDeferred, cooldowns, note_limit, remaining_limit, retry_after_seconds
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
 LAST_SESSIONS_FILE = 'last_sessions.json'
 DEFAULT_PROFILE_PROVIDER = 'agentrouter'
 CLI_COMMAND = 'checkin-agentrouter'
-GITHUB_LOGIN_URL = 'https://github.com/login'
-GITHUB_PROFILE_URL = 'https://github.com/settings/profile'
 NOTIFICATION_TITLE = 'AgentRouter Check-in'
-_browser_balance_domains: set[str] = set()
 
 
 def load_balance_hash():
@@ -731,250 +733,269 @@ async def login_with_credentials(
 		return None
 
 
-def _oauth_callback_completed(oauth_page, provider_page, provider_domain: str) -> bool:
-	if oauth_page is None:
-		return provider_domain in provider_page.url and '/login' not in provider_page.url
-	return oauth_page.is_closed() or (provider_domain in oauth_page.url and '/login' not in oauth_page.url)
+async def _github_required_action(page) -> str | None:
+	if page.is_closed():
+		return None
+	url = urlparse(page.url)
+	if (url.scheme, url.hostname) != ('https', 'github.com'):
+		return None
+	path = url.path.rstrip('/')
+	if path.startswith(('/sessions/two-factor', '/sessions/verified-device')):
+		return 'verification_required'
+	try:
+		title = (await page.title()).casefold().replace('-', ' ')
+	except Exception:  # Page may navigate or close while reading its title.
+		title = ''
+	if 'two factor authentication' in title or 'two factor verification' in title:
+		return 'verification_required'
+	if path == '/login':
+		return 'expired'
+	return None
 
 
-def _github_profile_requires_login(oauth_page) -> bool:
-	return oauth_page is not None and not oauth_page.is_closed() and oauth_page.url.startswith(GITHUB_LOGIN_URL)
+def _profile_action_hint(status: str, profile_name: str) -> str | None:
+	if status == 'verification_required':
+		return f'GitHub 授权需要双重验证，请运行 {CLI_COMMAND} add {profile_name}'
+	if status == 'expired':
+		return f'需要重新登录: {CLI_COMMAND} add {profile_name}'
+	return None
+
+
+def _capture_authorized_user(context, binding_page, provider_config, *, live_balances, balance_ready, interactive) -> asyncio.Future:
+	"""Require a successful provider callback and an identity from the same provider."""
+	future = asyncio.get_running_loop().create_future()
+	origin = urlparse(provider_config.domain)
+	callback = provider_config.github_auth_path.rstrip('/')
+	user_info = provider_config.user_info_path.rstrip('/')
+	callback_confirmed = False
+
+	async def on_response(response):
+		nonlocal callback_confirmed
+		url = urlparse(response.url)
+		path = url.path.rstrip('/')
+		if (url.scheme, url.netloc) != (origin.scheme, origin.netloc):
+			return
+		if response.status == 429 and path in ('/api/oauth/state', callback, provider_config.login_path, user_info):
+			message = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
+			if not future.done() and (path != user_info or callback_confirmed):
+				future.set_result(CheckinDeferred(message))
+			return
+		if path not in (callback, user_info) or (path == user_info and not callback_confirmed):
+			return
+		if response.request.method != 'GET':
+			return
+		try:
+			payload = await response.json()
+		except Exception:  # A redirect may precede the site's JSON receipt.
+			return
+		if not isinstance(payload, dict):
+			return
+		if response.status != 200 or payload.get('success') is not True:
+			if path == callback and not future.done() and 'success' in payload:
+				callback_confirmed = False
+				if interactive:
+					print('[SETUP] AgentRouter 尚未确认绑定。可在窗口内重试，或关闭绑定页取消。')
+				else:
+					future.set_result(CheckinDeferred('官网未确认本次 OAuth 授权。'))
+			return
+		if path == callback:
+			callback_confirmed = True
+		data = payload.get('data')
+		user_id = data.get('id') if isinstance(data, dict) else None
+		if not callback_confirmed or not str(user_id).isascii() or not str(user_id).isdecimal() or int(user_id) <= 0:
+			return
+		if path == user_info:
+			balance = parse_live_balance(payload, str(user_id))
+			if balance is not None:
+				live_balances[str(user_id)] = balance
+				if future.done() and isinstance(future.result(), dict) and str(future.result()['id']) == str(user_id):
+					balance_ready.set()
+		if not future.done():
+			future.set_result({'id': user_id})
+
+	context.on('response', on_response)
+	def cancel_wait(*_):
+		if not future.done():
+			future.set_result(None)
+
+	# GitHub can open and close a popup while the original tab handles the reply.
+	binding_pages = set()
+
+	def watch_page(tab):
+		binding_pages.add(tab)
+
+		def on_close(*_):
+			binding_pages.discard(tab)
+			if not binding_pages:
+				cancel_wait()
+
+		tab.once('close', on_close)
+
+	watch_page(binding_page)
+	context.on('page', watch_page)
+	context.once('close', cancel_wait)
+	return future
+
+
+async def _finish_interactive_binding(page, account_name, provider_config, timeout_ms, authorized_user):
+	"""Let GitHub choose which steps to show; wait for the provider across all tabs."""
+	print(f'[SETUP] {account_name}: 按页面提示完成登录或授权。如需双重验证，请在窗口内完成。')
+	print('[SETUP] AgentRouter 确认后，窗口会自动关闭。')
+	current = urlparse(page.url)
+	login = urlparse(f'{provider_config.domain}{provider_config.login_path}')
+	on_login = (
+		current.scheme, current.netloc, current.path.rstrip('/')
+	) == (login.scheme, login.netloc, login.path.rstrip('/'))
+	entry_task = None
+	try:
+		if on_login and not authorized_user.done():
+			entry_task = asyncio.create_task(click_github_login_entry(
+				page, min(timeout_ms, 30_000), provider=provider_config.name, account_name=account_name
+			))
+			await asyncio.wait((entry_task, authorized_user), return_when=asyncio.FIRST_COMPLETED)
+			if not authorized_user.done() and (entry_task.exception() or not entry_task.result()):
+				print('[SETUP] 如仍在 AgentRouter 登录页，请在该窗口选择 GitHub 登录。')
+		# There is no time limit on the user's password, consent or second factor.
+		profile = await authorized_user
+		if isinstance(profile, CheckinDeferred):
+			raise profile
+	finally:
+		if entry_task is not None:
+			entry_task.cancel()
+			await asyncio.gather(entry_task, return_exceptions=True)
+	if not profile:
+		print(f'[FAILED] {account_name}: 授权未完成或窗口已关闭。')
+	return profile
+
+
+async def _finish_scheduled_binding(context, page, account_name, provider_config, timeout_ms, authorized_user):
+	"""Wait across the opener and popup for the site's authenticated OAuth receipt."""
+	loop = asyncio.get_running_loop()
+	deadline = loop.time() + timeout_ms / 1000
+	click = asyncio.create_task(click_github_login_entry(
+		page, min(timeout_ms, 30_000), provider=provider_config.name, account_name=account_name
+	))
+	confirmations = {}
+	try:
+		while not authorized_user.done():
+			for tab in context.pages:
+				status = await _github_required_action(tab)
+				if status:
+					set_profile_status(provider_config.name, account_name, status, profile_root=get_profile_root())
+					raise CheckinDeferred(_profile_action_hint(status, account_name))
+				target = urlparse(tab.url)
+				if (target.scheme, target.netloc, target.path) == ('https', 'github.com', '/login/oauth/authorize'):
+					if tab not in confirmations:
+						confirmations[tab] = asyncio.create_task(confirm_github_oauth(tab, min(timeout_ms, 10_000)))
+			if click.done() and not click.result() and not confirmations:
+				raise CheckinDeferred('官网登录页未出现 GitHub 授权入口。')
+			remaining = deadline - loop.time()
+			if remaining <= 0:
+				# The callback may have been sent. Repeating OAuth here loses its outcome.
+				raise CheckinDeferred('在等待时间内未收到官网授权回执，本次签到未确认。')
+			await asyncio.wait((authorized_user,), timeout=min(0.35, remaining))
+		profile = authorized_user.result()
+		if isinstance(profile, CheckinDeferred):
+			raise profile
+		return profile
+	finally:
+		tasks = [click, *confirmations.values()]
+		for task in tasks:
+			task.cancel()
+		await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _open_storage_document(page, origin):
+	"""Access this provider's localStorage once without contacting the network or running its SPA."""
+	url = origin.rstrip('/') + '/.checkin-local-storage'
+	await page.route(url, lambda route: route.fulfill(status=200, content_type='text/html', body=''), times=1)
+	await page.goto(url, wait_until='domcontentloaded', timeout=5_000)
+
+
+@asynccontextmanager
+async def fresh_provider_session(context, page, provider_config):
+	"""Keep the previous dashboard usable if the fresh OAuth attempt fails."""
+	origin = provider_config.domain
+	previous = [cookie for cookie in await context.cookies(origin) if cookie['name'] == 'session']
+	await _open_storage_document(page, origin)
+	previous_user = await page.evaluate("() => localStorage.getItem('user')")
+	try:
+		await page.evaluate("() => localStorage.removeItem('user')")
+		for cookie in previous:
+			await context.clear_cookies(name='session', domain=cookie['domain'], path=cookie['path'])
+		yield
+	except BaseException:
+		try:
+			if previous:
+				await context.add_cookies(previous)
+			if previous_user is not None:
+				restore_page = await context.new_page() if page.is_closed() else page
+				await _open_storage_document(restore_page, origin)
+				await restore_page.evaluate("user => localStorage.setItem('user', user)", previous_user)
+		except Exception as exc:  # The user can close the interactive browser themselves.
+			print(f'[WARN] 上次控制台会话无法完整恢复（{type(exc).__name__}）。')
+		raise
 
 
 async def perform_github_browser_login(
-	account_name: str,
-	provider_config,
-	provider_name: str,
-	settings,
+	account_name: str, provider_config, provider_name: str, settings, *, interactive: bool = False,
 ) -> BrowserLoginResult | None:
-	"""使用指定持久浏览器 profile 走 GitHub OAuth 登录。"""
 	timeout_ms = settings.wait_timeout_ms
-
+	if limit := remaining_limit(provider_config.domain):
+		raise CheckinDeferred(limit)
 	try:
 		context = await launch_login_context(settings, use_proxy=provider_config.use_proxy)
-	except Exception as e:
-		print(f'[FAILED] {account_name}: Browser launch failed: {e}')
+	except Exception as exc:
+		print(f'[FAILED] {account_name}: 浏览器启动失败（{type(exc).__name__}）')
 		return None
-
-	page = None
 	try:
 		page = await context.new_page()
-		await reset_provider_auth_state(context, page, provider_config, account_name)
-		await prepare_browser_page(page)
-
-		login_url = f'{provider_config.domain}{provider_config.login_path}'
-		print(f'[INFO] {account_name}: Opening login page for GitHub OAuth: {login_url}')
-		await navigate_login_page(
-			page,
-			login_url,
-			timeout_ms,
-			provider=provider_name,
-			account_name=account_name,
-		)
-		initial_session_cookie = await get_session_cookie_value(page, cookie_url=provider_config.domain)
-		pages_before_oauth = tuple(context.pages)
-		clicked_github = await click_github_login_entry(
-			page,
-			min(timeout_ms, 30_000),
-			provider=provider_name,
-			account_name=account_name,
-		)
-		oauth_page = next((candidate for candidate in context.pages if candidate not in pages_before_oauth), None)
-		if clicked_github and oauth_page is None:
-			try:
-				await page.wait_for_url(
-					lambda url: not (provider_config.domain in str(url) and '/login' in str(url)),
-					timeout=min(timeout_ms, 3_000),
-				)
-			except Exception:  # nosec B110
-				pass
-			oauth_page = next((candidate for candidate in context.pages if candidate not in pages_before_oauth), None)
-		if oauth_page is not None:
-			print(f'[INFO] {account_name}: GitHub OAuth opened in a new browser page')
-			post_state_session_cookie = await get_session_cookie_value(page, cookie_url=provider_config.domain)
-			if await confirm_github_oauth(oauth_page, min(timeout_ms, 10_000)):
-				initial_session_cookie = post_state_session_cookie
-				print(f'[INFO] {account_name}: Confirmed GitHub OAuth authorization')
-
-		still_on_provider_login = provider_config.domain in page.url and '/login' in page.url
-		if not clicked_github or (oauth_page is None and still_on_provider_login):
-			auth_url = await build_github_oauth_authorize_url(page, account_name)
-			if not auth_url:
-				auth_url = f'{provider_config.domain}{provider_config.github_auth_path}'
-			print(f'[WARN] {account_name}: GitHub OAuth was not triggered from login page; using direct authorization')
-			initial_session_cookie = await get_session_cookie_value(page, cookie_url=provider_config.domain)
-			await page.goto(auth_url, wait_until='domcontentloaded', timeout=min(timeout_ms, 60_000))
-
-		session_cookie_changed = await wait_for_session_cookie(
-			page,
-			min(timeout_ms, 8_000),
-			cookie_url=provider_config.domain,
-			previous_value=initial_session_cookie,
-		)
-		if not session_cookie_changed:
-			print(f'[WARN] {account_name}: Provider session cookie was not observed before verification')
-		oauth_callback_completed = _oauth_callback_completed(oauth_page, page, provider_config.domain)
-		github_login_required = _github_profile_requires_login(oauth_page)
-		if github_login_required:
-			profile_name = settings.browser_profile or account_name
-			mark_profile_expired(provider_name, profile_name, profile_root=get_profile_root())
-			print(f'[FAILED] {account_name}: Saved GitHub profile requires login')
-			print(f'[HINT] Run: {CLI_COMMAND} add {profile_name}')
-			await save_login_screenshot(oauth_page, provider_name, account_name, 'github-profile-login-required')
-			await context.close()
-			return None
-		session_verified = session_cookie_changed and oauth_callback_completed
-
-		console_url = f'{provider_config.domain}/console'
-		user_profile = await verify_browser_login(page, console_url, timeout_ms)
-		if not user_profile and not session_verified:
-			print(f'[FAILED] {account_name}: GitHub browser login failed - /api/user/self not verified')
-			await save_login_screenshot(page, provider_name, account_name, 'github-browser-not-authenticated')
-			await context.close()
-			return None
-		if not user_profile:
-			print(f'[INFO] {account_name}: GitHub OAuth verified by completed callback and new session cookie')
-
-		cookies = await context.cookies()
-		all_cookies = {
-			cookie.get('name'): cookie.get('value') for cookie in cookies if cookie.get('name') and cookie.get('value')
-		}
-		if not all_cookies.get('session'):
-			print(f'[FAILED] {account_name}: GitHub browser login did not produce a provider session cookie')
-			await context.close()
-			return None
-		api_user = str(user_profile['id']) if user_profile and user_profile.get('id') is not None else None
-		print(f'[SUCCESS] {account_name}: GitHub browser login successful, got {len(all_cookies)} cookies')
-		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, user_profile=user_profile)
-
-	except Exception as e:
-		print(f'[FAILED] {account_name}: Error during GitHub browser login: {e}')
-		if page is not None:
-			await save_login_screenshot(page, provider_name, account_name, 'github-browser-login-error')
-		await context.close()
+		async with fresh_provider_session(context, page, provider_config):
+			await prepare_browser_page(page)
+			live_balances = {}
+			balance_ready = asyncio.Event()
+			identity = _capture_authorized_user(
+				context, page, provider_config, live_balances=live_balances, balance_ready=balance_ready, interactive=interactive
+			)
+			await page.goto(provider_config.domain + provider_config.login_path,
+				wait_until='domcontentloaded', timeout=min(timeout_ms, 60_000))
+			if interactive:
+				profile = await _finish_interactive_binding(page, account_name, provider_config, timeout_ms, identity)
+			else:
+				profile = await _finish_scheduled_binding(context, page, settings.browser_profile or account_name,
+					provider_config, timeout_ms, identity)
+			if not profile:
+				raise CheckinDeferred('账号窗口已关闭，官网授权尚未确认。')
+			user = str(profile['id'])
+			if not interactive:
+				marker = read_profile_marker(provider_name, settings.browser_profile or account_name, profile_root=get_profile_root())
+				previous_id = marker.get('api_user') or (load_last_session(account_name) or {}).get('api_user')
+				if previous_id and str(previous_id) != user:
+					raise CheckinDeferred(f'官网返回了不同的账号，请运行 {CLI_COMMAND} add {settings.browser_profile or account_name}')
+			if not await wait_for_session_cookie(page, min(timeout_ms, 8_000), cookie_url=provider_config.domain):
+				raise CheckinDeferred('官网已确认身份，但未建立登录会话。')
+			# Let the app finish its redirect and persist the authenticated dashboard identity.
+			# Only the dashboard response, never the callback's placeholder quota, supplies a balance.
+			if user not in live_balances:
+				try:
+					await asyncio.wait_for(balance_ready.wait(), min(0.5 if interactive else 2.5, timeout_ms / 1000))
+				except TimeoutError:
+					pass
+			cookies = {} if interactive else {
+				c['name']: c['value'] for c in await context.cookies(provider_config.domain) if c['name'] == 'session'
+			}
+			print(f'[SUCCESS] {account_name}: AgentRouter 已确认本次 OAuth 身份')
+			return BrowserLoginResult(cookies=cookies, api_user=user, user_profile=profile, live_balance=live_balances.get(user))
+	except CheckinDeferred as exc:
+		if not interactive:
+			raise
+		print(f'[FAILED] {account_name}: {exc}')
 		return None
-
-
-async def reset_provider_auth_state(context, page, provider_config, account_name: str) -> None:
-	"""清掉 provider 登录态，但保留同一浏览器 profile 里的 GitHub 登录态。"""
-	hostname = urlparse(provider_config.domain).hostname
-	if not hostname:
-		print(f'[WARN] {account_name}: Unable to parse provider domain for auth reset')
-		return
-
-	for domain in {hostname, f'.{hostname}'}:
-		try:
-			await context.clear_cookies(domain=domain)
-		except Exception as exc:
-			print(f'[WARN] {account_name}: Unable to clear provider cookies for {domain}: {exc}')
-
-	init_script = f"""() => {{
-		if (location.hostname === {json.dumps(hostname)}) {{
-			localStorage.removeItem('user');
-			sessionStorage.clear();
-		}}
-	}}"""
-	try:
-		await page.add_init_script(init_script)
 	except Exception as exc:
-		print(f'[WARN] {account_name}: Unable to install provider storage reset script: {exc}')
-
-	print(f'[INFO] {account_name}: Cleared provider auth state for {hostname}; GitHub profile kept')
-
-
-async def build_github_oauth_authorize_url(page, account_name: str) -> str | None:
-	"""按 AgentRouter 前端当前流程构造 GitHub OAuth 授权 URL。"""
-	try:
-		oauth_data = await page.evaluate(
-			"""async () => {
-				const status = JSON.parse(localStorage.getItem('status') || '{}');
-				const clientId = status.github_client_id;
-				if (!clientId) return null;
-				const response = await fetch('/api/oauth/state', { cache: 'no-store' });
-				const data = await response.json();
-				if (!data || !data.success || !data.data) return null;
-				return { clientId, state: data.data };
-			}"""
-		)
-	except Exception as exc:
-		print(f'[WARN] {account_name}: Unable to build GitHub OAuth URL from page state: {exc}')
+		print(f'[FAILED] {account_name}: GitHub OAuth interrupted ({type(exc).__name__})')
 		return None
-
-	if not isinstance(oauth_data, dict):
-		return None
-	client_id = oauth_data.get('clientId')
-	state = oauth_data.get('state')
-	if not client_id or not state:
-		return None
-
-	return 'https://github.com/login/oauth/authorize?' + urlencode(
-		{
-			'client_id': str(client_id),
-			'state': str(state),
-			'scope': 'user:email',
-		}
-	)
-
-
-async def perform_direct_github_login(
-	account_name: str,
-	provider_name: str,
-	settings,
-	*,
-	use_proxy: bool = False,
-) -> BrowserLoginResult | None:
-	"""直接打开 GitHub 登录页，保存独立 profile 的 GitHub 登录态。"""
-	timeout_ms = settings.wait_timeout_ms
-
-	try:
-		context = await launch_login_context(settings, use_proxy=use_proxy)
-	except Exception as e:
-		print(f'[FAILED] {account_name}: Browser launch failed: {e}')
-		return None
-
-	page = None
-	try:
-		page = await context.new_page()
-		await prepare_browser_page(page)
-		print(f'[SETUP] {account_name}: Opening GitHub profile page: {GITHUB_PROFILE_URL}')
-		print('[SETUP] Complete GitHub login and any verification challenge in the browser window.')
-		await page.goto(GITHUB_PROFILE_URL, wait_until='domcontentloaded', timeout=min(timeout_ms, 60_000))
-		deadline = time.monotonic() + timeout_ms / 1000
-
-		while time.monotonic() < deadline:
-			if page.url.startswith(GITHUB_PROFILE_URL):
-				cookies = await context.cookies('https://github.com')
-				cookies_by_name = {
-					cookie.get('name'): cookie.get('value')
-					for cookie in cookies
-					if cookie.get('name') and cookie.get('value')
-				}
-				if not (cookies_by_name.get('user_session') or cookies_by_name.get('logged_in') == 'yes'):
-					await asyncio.sleep(1)
-					continue
-				all_cookies = {
-					cookie.get('name'): cookie.get('value')
-					for cookie in cookies
-					if cookie.get('name') and cookie.get('value')
-				}
-				print(f'[SUCCESS] {account_name}: GitHub login saved, got {len(all_cookies)} GitHub cookies')
-				await context.close()
-				return BrowserLoginResult(cookies=all_cookies)
-
-			await asyncio.sleep(1)
-
-		print(f'[FAILED] {account_name}: GitHub login was not verified before timeout')
-		await save_login_screenshot(page, provider_name, account_name, 'github-direct-login-timeout')
+	finally:
 		await context.close()
-		return None
-
-	except Exception as e:
-		print(f'[FAILED] {account_name}: Error during direct GitHub login: {e}')
-		if page is not None:
-			await save_login_screenshot(page, provider_name, account_name, 'github-direct-login-error')
-		await context.close()
-		return None
 
 
 async def login_with_github_browser(
@@ -1003,22 +1024,10 @@ async def login_with_github_browser(
 
 	result = await perform_github_browser_login(account_name, provider_config, provider_name, settings)
 	if not result:
-		if get_profile_status(provider_name, profile_name, profile_root=get_profile_root()) == 'expired':
-			print(f'[WARN] {account_name}: GitHub profile is expired')
-		else:
-			print(f'[WARN] {account_name}: GitHub login attempt failed; profile status unchanged')
 		return None
-	if result.api_user is None:
-		previous_session = load_last_session(account_name)
-		previous_api_user = previous_session.get('api_user') if previous_session else None
-		if previous_api_user:
-			result = BrowserLoginResult(
-				cookies=result.cookies,
-				api_user=str(previous_api_user),
-				user_profile=result.user_profile,
-			)
-			print(f'[INFO] {account_name}: Reusing API user id from previous successful session')
-	mark_profile_dir_valid(settings.profile_dir)
+	if not result.api_user:
+		return None
+	mark_profile_dir_valid(settings.profile_dir, api_user=result.api_user)
 	return result
 
 
@@ -1027,32 +1036,20 @@ async def setup_github_browser_profile(
 	provider_config,
 	provider_name: str,
 ) -> BrowserLoginResult | None:
-	"""覆盖并重新创建一个本地 GitHub 浏览器登录 profile。"""
+	"""在可见的账号窗口中完成 GitHub 到 AgentRouter 的授权。"""
 	profile_name = validate_profile_name(profile_name)
-	print(f'[SETUP] Recreating browser profile "{profile_name}" for {provider_name}')
 	settings = load_browser_login_settings(
 		profile_name,
 		provider_name,
 		persist_profile=True,
 		browser_profile=profile_name,
-		reset_profile=True,
 	)
-	settings = settings.__class__(
-		headless=False,
-		humanize=settings.humanize,
-		wait_timeout_ms=max(settings.wait_timeout_ms, 180_000),
-		profile_dir=settings.profile_dir,
-		cloakbrowser_binary_path=settings.cloakbrowser_binary_path,
-		persist_profile=settings.persist_profile,
-		browser_profile=settings.browser_profile,
-	)
-	print(f'[SETUP] Browser profile path: {settings.profile_dir}')
-	print('[SETUP] Please complete GitHub login in the browser window. The script will save it after verification.')
-	return await perform_direct_github_login(
+	return await perform_github_browser_login(
 		profile_name,
+		provider_config,
 		provider_name,
-		settings,
-		use_proxy=provider_config.use_proxy,
+		replace(settings, headless=False),
+		interactive=True,
 	)
 
 
@@ -1103,7 +1100,12 @@ def run_profile_delete(provider_name: str, profile_name: str) -> int:
 		print(f'[FAILED] {exc}')
 		return 2
 
+	marker = read_profile_marker(provider_name, profile_name, profile_root=get_profile_root())
+	provider = AppConfig.load_from_env().get_provider(provider_name)
+	user = marker.get('api_user') or (load_last_session(profile_name) or {}).get('api_user')
 	deleted = delete_profile(provider_name, profile_name, profile_root=get_profile_root())
+	if provider and user:
+		balance_history.forget(provider.domain, user)
 	if provider_name == DEFAULT_PROFILE_PROVIDER:
 		remove_agentrouter_profile_name_from_env_file(profile_name)
 		delete_last_session(profile_name)
@@ -1115,19 +1117,12 @@ def run_profile_delete(provider_name: str, profile_name: str) -> int:
 
 
 async def run_profile_add(provider_name: str, profile_name: str) -> int:
-	"""覆盖创建指定浏览器 profile，并等待用户完成 GitHub 登录。"""
+	"""添加账号或使用已有 profile 完成 AgentRouter 授权。"""
 	try:
 		profile_name = validate_profile_name(profile_name)
 	except ValueError as exc:
 		print(f'[FAILED] {exc}')
 		return 2
-
-	if get_profile_status(provider_name, profile_name, profile_root=get_profile_root()) == 'valid':
-		print(f'[WARN] Browser profile "{profile_name}" is still valid.')
-		answer = input(f'Overwrite "{profile_name}" anyway? [y/N] ').strip().lower()
-		if answer not in {'y', 'yes'}:
-			print('[CANCELLED] Profile was not changed')
-			return 1
 
 	app_config = AppConfig.load_from_env()
 	provider_config = app_config.get_provider(provider_name)
@@ -1136,8 +1131,8 @@ async def run_profile_add(provider_name: str, profile_name: str) -> int:
 		return 1
 
 	result = await setup_github_browser_profile(profile_name, provider_config, provider_name)
-	if not result:
-		print(f'[FAILED] Browser profile "{profile_name}" was not verified. Please run add again.')
+	if not result or not result.api_user:
+		print(f'[FAILED] {profile_name} 的 AgentRouter 授权尚未确认。')
 		return 1
 	marker = {
 		'provider': provider_name,
@@ -1154,145 +1149,151 @@ async def run_profile_add(provider_name: str, profile_name: str) -> int:
 	)
 	if provider_name == DEFAULT_PROFILE_PROVIDER:
 		add_agentrouter_profile_name_to_env_file(profile_name)
-	print(f'[SUCCESS] Browser profile "{profile_name}" saved and verified')
+	print(f'[SUCCESS] {profile_name}: AgentRouter 授权已确认，账号已保存。')
 	return 0
 
 
 def print_usage() -> None:
 	print('Usage:')
-	print(f'  {CLI_COMMAND}                 Run daily check-in')
-	print(f'  {CLI_COMMAND} add <name>      Recreate and save a GitHub browser profile')
+	print(f'  {CLI_COMMAND}                 Run daily check-in (option: --no-notify)')
+	print(f'  {CLI_COMMAND} add <name>      Add or verify one account with its GitHub profile')
+	print(f'  {CLI_COMMAND} balance [name] Read live balances without running check-in')
 	print(f'  {CLI_COMMAND} list            List configured and saved browser profiles')
 	print(f'  {CLI_COMMAND} delete <name>   Delete a saved browser profile')
 
 
-def get_user_info(client, headers, user_info_url: str):
-	"""获取用户信息"""
+def balance_document_error(text: str) -> dict:
+	page = text[:32768].lower()
+	if any(tag in page for tag in ('acw_sc__v2', 'challenge-platform', 'cf-chl-', 'aliyuncaptcha', 'human verification')):
+		return {'success': False, 'error': '官网余额接口要求网页验证，实时余额暂不可用', 'retryable': False}
+	return {'success': False, 'error': '余额接口返回网页', 'use_dashboard': True}
+
+
+def get_user_info(client, headers, user_info_url: str, api_user: str | None = None):
+	"""Read the authenticated account's current balance directly from its provider."""
 	try:
-		response = client.get(user_info_url, headers=headers, timeout=30)
-
-		if response.status_code == 403:
-			return {'success': False, 'error': 'Balance API returned HTTP 403', 'browser_required': True}
-		if response.status_code == 200:
-			try:
-				data = response.json()
-			except ValueError:
-				return {'success': False, 'error': 'Balance API returned a non-JSON page', 'browser_required': True}
-			if not isinstance(data, dict):
-				return {'success': False, 'error': 'Invalid balance API response'}
-			if data.get('success'):
-				user_data = data.get('data', {})
-				quota = round(user_data.get('quota', 0) / 500000, 2)
-				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-				return {
-					'success': True,
-					'quota': quota,
-					'used_quota': used_quota,
-					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
-	except Exception as e:
-		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+		response = client.get(user_info_url, headers=headers, timeout=12)
+		if response.status_code == 429:
+			seconds = retry_after_seconds(response.headers.get('retry-after'))
+			return {'success': False, 'error': f'余额接口 HTTP 429，请至少等待 {seconds} 秒', 'retry_after': seconds, 'retryable': False}
+		if response.status_code != 200:
+			return {
+				'success': False, 'error': f'余额接口 HTTP {response.status_code}',
+				'use_dashboard': response.status_code in (401, 403),
+				'retryable': response.status_code >= 500,
+			}
+		try:
+			payload = response.json()
+		except ValueError:
+			return balance_document_error(response.text)
+		if not isinstance(payload, dict) or payload.get('success') is not True:
+			return {'success': False, 'error': '余额接口未确认当前会话', 'use_dashboard': True}
+		balance = parse_live_balance(payload, api_user)
+		if balance is None:
+			return {'success': False, 'error': '余额字段无效或返回的账号不匹配', 'retryable': False}
+		return balance
+	except httpx.HTTPError as exc:
+		return {'success': False, 'error': f'余额接口连接失败（{type(exc).__name__}）'}
 
 
-def live_browser_balance(payload: object, api_user: str | None) -> dict | None:
-	"""Accept only a fresh successful API response for the requested account."""
+def parse_live_balance(payload: object, api_user: str | None) -> dict | None:
+	"""Normalize only an official response for the expected identity."""
 	if not isinstance(payload, dict) or payload.get('success') is not True:
 		return None
 	profile = payload.get('data')
 	if not isinstance(profile, dict) or not api_user or str(profile.get('id')) != str(api_user):
 		return None
+	if any(isinstance(profile.get(field), bool) for field in ('quota', 'used_quota')):
+		return None
 	try:
 		quota = float(profile['quota']) / 500_000
 		used_quota = float(profile['used_quota']) / 500_000
-	except (KeyError, TypeError, ValueError):
+	except (KeyError, TypeError, ValueError, OverflowError):
 		return None
 	if not all(math.isfinite(value) and value >= 0 for value in (quota, used_quota)):
 		return None
 	quota, used_quota = round(quota, 2), round(used_quota, 2)
 	return {
-		'success': True,
-		'quota': quota,
-		'used_quota': used_quota,
+		'success': True, 'quota': quota, 'used_quota': used_quota, '_live_balance': True,
 		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-		'_live_balance': True,
 	}
 
 
-async def run_browser_user_info_request(account_name: str, provider_config, cookies: dict, api_user: str | None):
-	"""Keep WAF navigation and the balance request inside one isolated browser."""
-	if not api_user or not cookies.get('session'):
-		return None
-	browser = None
+async def read_saved_dashboard_balance(account_name, provider_config, profile_name, api_user):
+	"""Observe the normal dashboard's own reply in this account's saved profile."""
+	settings = load_browser_login_settings(
+		account_name, provider_config.name, persist_profile=True, browser_profile=profile_name
+	)
+	if not settings.profile_dir.is_dir():
+		return {'success': False, 'error': '未找到已保存的账号窗口', 'retryable': False}
+	context = None
 	try:
-		kwargs = {'headless': True, 'humanize': False}
-		proxy = get_playwright_proxy(use_proxy=provider_config.use_proxy)
-		if proxy:
-			kwargs['proxy'] = proxy
-		browser = await launch_async(**kwargs)
-		context = await browser.new_context()
-		await context.add_cookies([
-			{'name': 'session', 'value': cookies['session'], 'url': provider_config.domain}
-		])
+		context = await launch_login_context(replace(settings, headless=True, humanize=False), use_proxy=provider_config.use_proxy)
 		page = await context.new_page()
-		await page.goto(f'{provider_config.domain}/console', wait_until='domcontentloaded', timeout=60_000)
-		await wait_for_waf_ready(page)
-		payload = await page.evaluate(
-			"""async ({ path, apiUser, headerName }) => {
-				const response = await fetch(path, {
-					credentials: 'include', cache: 'no-store',
-					headers: { Accept: 'application/json', [headerName]: apiUser },
-					signal: AbortSignal.timeout(30000),
-				});
-				if (!response.ok) return null;
-				try { return await response.json(); } catch { return null; }
-			}""",
-			{'path': provider_config.user_info_path, 'apiUser': str(api_user), 'headerName': provider_config.api_user_key},
-		)
-		result = live_browser_balance(payload, api_user)
-		if result:
-			print(f'[INFO] {account_name}: Balance verified in browser')
+		user_url = f'{provider_config.domain}{provider_config.user_info_path}'
+		finished = asyncio.get_running_loop().create_future()
+		login_url = urlparse(provider_config.domain + provider_config.login_path)
+
+		def navigated(frame):
+			target = urlparse(frame.url)
+			if frame == page.main_frame and (target.scheme, target.netloc, target.path.rstrip('/')) == (
+				login_url.scheme, login_url.netloc, login_url.path.rstrip('/')
+			) and not finished.done():
+				finished.set_result({'success': False, 'error': '控制台已返回登录页，当前会话无法读取余额', 'retryable': False})
+
+		async def received(response):
+			if finished.done() or not is_user_info_response(response, user_url):
+				return
+			result = {'success': False, 'error': f'控制台余额未确认（HTTP {response.status}）', 'retryable': response.status >= 500}
+			if response.status == 429:
+				result['error'] = note_limit(provider_config.domain, retry_after_seconds(response.headers.get('retry-after')))
+			elif response.status == 200:
+				try:
+					result = parse_live_balance(await response.json(), api_user) or result
+				except Exception:
+					try:
+						result = {**balance_document_error(await response.text()), 'retryable': False}
+					except Exception:
+						result['error'] = '官网余额响应无法读取'
+			if not finished.done():
+				finished.set_result(result)
+
+		page.on('response', received)
+		page.on('framenavigated', navigated)
+		navigation = await page.goto(f'{provider_config.domain}/console', wait_until='domcontentloaded', timeout=12_000)
+		if navigation is not None and navigation.status == 429:
+			message = note_limit(provider_config.domain, retry_after_seconds(navigation.headers.get('retry-after')))
+			return {'success': False, 'error': message, 'retryable': False}
+		result = await asyncio.wait_for(finished, timeout=8)
+		if user_info_has_balance(result):
+			print(f'[INFO] {account_name}: 已从该账号的控制台核实余额')
 		return result
 	except Exception as exc:
-		print(f'[WARN] {account_name}: Browser balance query failed ({type(exc).__name__})')
-		return None
+		return {'success': False, 'error': f'控制台余额未返回（{type(exc).__name__}）'}
 	finally:
-		if browser is not None:
-			await browser.close()
+		if context is not None:
+			await context.close()
 
 
 async def query_session_user_info(account, account_name, provider_config, cookies, api_user):
-	if provider_config.domain not in _browser_balance_domains:
-		prepared = await prepare_cookies(account_name, provider_config, cookies)
-		if not prepared:
-			return None
+	if limit := remaining_limit(provider_config.domain):
+		return {'success': False, 'error': limit, 'retryable': False}
+	if not api_user:
+		return {'success': False, 'error': '缺少账号身份，无法核实余额', 'retryable': False}
+	if cookies:
 		result = await asyncio.to_thread(
-			run_user_info_request, prepared, account, account_name, provider_config,
+			run_user_info_request, cookies, account, account_name, provider_config,
 			api_user_override=api_user, use_proxy=provider_config.use_proxy,
 		)
-		if not result or not result.get('browser_required'):
+		if result and result.get('retry_after'):
+			result['error'] = note_limit(provider_config.domain, result['retry_after'])
+		if not result or not result.get('use_dashboard') or not account.uses_github_browser():
+			balance_history.remember(provider_config.domain, api_user, result)
 			return result
-		_browser_balance_domains.add(provider_config.domain)
-		print(f'[INFO] {account_name}: Switching balance queries to browser after an HTML/403 response')
-	return await run_browser_user_info_request(account_name, provider_config, cookies, api_user)
-
-
-def user_info_from_browser_profile(user_profile: dict | None) -> dict | None:
-	if not isinstance(user_profile, dict):
-		return None
-	try:
-		quota = round(float(user_profile['quota']) / 500000, 2)
-		used_quota = round(float(user_profile['used_quota']) / 500000, 2)
-	except (KeyError, TypeError, ValueError):
-		return None
-	if quota == 0 and used_quota == 0:
-		return None
-	return {
-		'success': True,
-		'quota': quota,
-		'used_quota': used_quota,
-		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
-	}
+		print(f'[INFO] {account_name}: {result["error"]}，读取已绑定账号的控制台')
+	result = await read_saved_dashboard_balance(account_name, provider_config, account.browser_profile or account_name, api_user)
+	balance_history.remember(provider_config.domain, api_user, result)
+	return result
 
 
 def make_request_headers(provider_config, account: AccountConfig, api_user_override: str | None = None) -> dict:
@@ -1344,9 +1345,9 @@ def run_user_info_request(
 			client.cookies.update(cookies)
 			headers = make_request_headers(provider_config, account, api_user_override)
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			return get_user_info(client, headers, user_info_url)
-	except Exception as e:
-		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+			return get_user_info(client, headers, user_info_url, api_user_override or account.api_user)
+	except (ValueError, httpx.HTTPError) as exc:
+		return {'success': False, 'error': f'余额连接失败（{type(exc).__name__}）'}
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -1396,13 +1397,9 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 					return True
 				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
 				return False
-		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
+		except (ValueError, AttributeError):
+			print(f'[FAILED] {account_name}: Check-in response did not confirm success')
+			return False
 	else:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		return False
@@ -1432,7 +1429,7 @@ def format_daily_notification(
 		return f'本次签到+{reward_text}'
 
 	lines = [
-		'每日签到成功',
+		'每日签到成功' if success_count == total_count else '每日签到未全部完成',
 		f'时间: {execution_time}',
 		f'结果: {success_count}/{total_count}',
 		'',
@@ -1445,13 +1442,17 @@ def format_daily_notification(
 		status = '✅' if detail.get('success') else '❌'
 		quota = detail.get('after_quota')
 		if not detail.get('success'):
-			quota_text = '获取失败'
+			before = detail.get('before_quota')
+			quota_text = '获取失败' if before is None else f'签到前 ${before:.2f}'
+			if before is None and detail.get('last_reading'):
+				quota_text = balance_history.format_reading(detail['last_reading'])
 			hint = detail.get('failure_hint')
 			hint_text = f'  （{hint}）' if hint else ''
 			lines.append(f'{status} {name.ljust(max_name_length)}  {quota_text}{hint_text}')
 			continue
 		if quota is None:
-			quota_text = '余额获取失败'
+			prior = detail.get('last_reading')
+			quota_text = detail.get('balance_hint', '余额获取失败') + (' · ' + balance_history.format_reading(prior) if prior else '')
 		else:
 			quota_text = f'${quota:.2f}'
 		reward_text = format_reward(detail.get('check_in_reward'))
@@ -1508,34 +1509,37 @@ async def query_previous_session_balance(
 		return None
 
 	_set_account_step(1, '查询签到前余额')
-	previous_session = load_last_session(account_name)
-	if not previous_session:
-		print(f'[INFO] {account_name}: No previous AgentRouter session; first run will not show check-in increment')
+	previous_session = load_last_session(account_name) or {}
+	marker = read_profile_marker(account.provider, account.browser_profile or account_name, profile_root=get_profile_root())
+	expected_user = marker.get('api_user') or previous_session.get('api_user')
+	if not expected_user:
+		print(f'[INFO] {account_name}: No verified identity available for a previous balance')
 		return None
+	if str(expected_user) != str(previous_session.get('api_user')):
+		previous_session = {}  # The name may have been rebound to another account.
 
 	async def run_attempts() -> dict | None:
 		print(f'[INFO] {account_name}: Reading balance with previous AgentRouter session')
-		# 旧状态只持久化 session cookie。WAF cookie 仅为本轮查询临时补齐，不写入本地状态。
 		max_attempt_count = max(max_attempts, 1)
 		for attempt in range(1, max_attempt_count + 1):
 			_set_account_step(1, f'查询签到前余额 {attempt}/{max_attempt_count}')
 			user_info_before = await query_session_user_info(
-				account, account_name, provider_config, previous_session['cookies'], previous_session.get('api_user')
+				account, account_name, provider_config, previous_session.get('cookies'), str(expected_user)
 			)
 			if user_info_before:
-				if user_info_before and user_info_before.get('success'):
-					if previous_session.get('checkin_date') == datetime.now().date().isoformat():
-						user_info_before['_checked_in_by_script_today'] = True
+				if user_info_has_balance(user_info_before):
 					print(user_info_before.get('display', f':money: Current balance: ${user_info_before["quota"]}'))
 					return user_info_before
-				error = user_info_before.get('error', 'Unknown error') if user_info_before else 'No response'
+				error = user_info_before.get('error', '无有效余额')
 				print(
 					f'[WARN] {account_name}: Previous session balance query failed '
 					f'({attempt}/{max_attempt_count}): {error}'
 				)
+				if user_info_before.get('retryable') is False:
+					break
 			else:
 				print(
-					f'[WARN] {account_name}: Unable to prepare WAF cookies for previous-session balance query '
+					f'[WARN] {account_name}: No balance returned for previous session '
 					f'({attempt}/{max_attempt_count})'
 				)
 
@@ -1562,7 +1566,9 @@ def user_info_has_balance(user_info: dict | None) -> bool:
 		used_quota = float(user_info['used_quota'])
 	except (KeyError, TypeError, ValueError):
 		return False
-	return (quota != 0 or used_quota != 0) or user_info.get('_live_balance') is True
+	return all(math.isfinite(value) and value >= 0 for value in (quota, used_quota)) and (
+		quota != 0 or used_quota != 0 or user_info.get('_live_balance') is True
+	)
 
 
 async def query_post_login_balance(
@@ -1574,6 +1580,11 @@ async def query_post_login_balance(
 	max_attempts: int = 3,
 ) -> dict | None:
 	"""OAuth 释放并发槽位后，用新 session 独立重试签到后余额。"""
+	if login_result.live_balance is not None:
+		if provider_config is not None:
+			balance_history.remember(provider_config.domain, login_result.api_user, login_result.live_balance)
+		print(f'[INFO] {account_name}: 已从本次登录的控制台核实余额')
+		return login_result.live_balance
 	session_cookie = login_result.cookies.get('session')
 	if not session_cookie:
 		print(f'[WARN] {account_name}: Check-in succeeded but new session cookie is unavailable')
@@ -1581,6 +1592,7 @@ async def query_post_login_balance(
 
 	async def run_attempts() -> dict | None:
 		max_attempt_count = max(max_attempts, 1)
+		last_problem = None
 		for attempt in range(1, max_attempt_count + 1):
 			_set_account_step(3, f'查询签到后余额 {attempt}/{max_attempt_count}')
 			user_info = await query_session_user_info(
@@ -1602,15 +1614,18 @@ async def query_post_login_balance(
 					f'[WARN] {account_name}: Post-login balance query failed '
 					f'({attempt}/{max_attempt_count}): {error}'
 				)
+				if user_info.get('retryable') is False:
+					last_problem = user_info
+					break
 			else:
 				print(
-					f'[WARN] {account_name}: Unable to prepare WAF cookies for post-login balance query '
+					f'[WARN] {account_name}: No balance returned after login '
 					f'({attempt}/{max_attempt_count})'
 				)
 			if attempt < max_attempt_count:
 				await asyncio.sleep(1)
 		print(f'[WARN] {account_name}: Check-in succeeded but post-login balance is unavailable')
-		return None
+		return last_problem
 
 	gate = _balance_query_gate.get()
 	if gate is None:
@@ -1667,20 +1682,12 @@ async def check_in_account(
 				provider_config,
 				login_result,
 			)
-			verified_user_info_after = user_info_after
-			if user_info_after is None and user_info_before and user_info_before.get('_checked_in_by_script_today'):
-				user_info_after = {
-					key: value for key, value in user_info_before.items() if not key.startswith('_')
-				}
-				print(f'[INFO] {account_name}: Reusing live balance because this script already checked in today')
 			if user_info_after and user_info_after.get('success'):
 				print(user_info_after.get('display', f':money: Current balance: ${user_info_after["quota"]}'))
 			print(f'[INFO] {account_name}: Check-in completed automatically (triggered by GitHub OAuth login)')
 			_set_account_step(4, '保存状态')
-			if user_info_has_balance(verified_user_info_after):
+			if resolved_api_user:
 				save_last_session(account_name, all_cookies, resolved_api_user)
-			else:
-				print(f'[WARN] {account_name}: Keeping the last verified session because new balance was unavailable')
 			return True, user_info_before, user_info_after
 		else:
 			print(f'[FAILED] {account_name}: GitHub browser login failed, will not use stale session cookies')
@@ -1747,6 +1754,12 @@ async def check_in_account_with_retries(
 
 	_set_account_attempt(1, max_attempts)
 	if is_github_browser:
+		profile_name = getattr(account, 'browser_profile', None) or account_name
+		provider_name = getattr(account, 'provider', DEFAULT_PROFILE_PROVIDER)
+		status = get_profile_status(provider_name, profile_name, profile_root=get_profile_root())
+		if hint := _profile_action_hint(status, profile_name):
+			print(f'[FAILED] {account_name}: {hint}')
+			return last_result
 		user_info_before = await query_previous_session_balance(account, account_index, app_config, max_attempts=3)
 
 	for attempt in range(1, max_attempts + 1):
@@ -1755,24 +1768,27 @@ async def check_in_account_with_retries(
 			_set_account_step(0, '准备重试')
 			print(f'[RETRY] {account_name}: retrying check-in ({attempt - 1}/{max_retries})')
 
-		if is_github_browser:
-			last_result = await check_in_account(
-				account,
-				account_index,
-				app_config,
-				user_info_before=user_info_before,
-				query_previous_balance=False,
-			)
-		else:
-			last_result = await check_in_account(account, account_index, app_config)
+		try:
+			if is_github_browser:
+				last_result = await check_in_account(
+					account,
+					account_index,
+					app_config,
+					user_info_before=user_info_before,
+					query_previous_balance=False,
+				)
+			else:
+				last_result = await check_in_account(account, account_index, app_config)
+		except CheckinDeferred as exc:
+			print(f'[FAILED] {account_name}: {exc}')
+			return False, user_info_before, {'success': False, 'error': str(exc)}
 		success, _, _ = last_result
 		if success:
 			return last_result
 		if is_github_browser:
-			profile_name = getattr(account, 'browser_profile', None) or account_name
-			provider_name = getattr(account, 'provider', DEFAULT_PROFILE_PROVIDER)
-			if get_profile_status(provider_name, profile_name, profile_root=get_profile_root()) == 'expired':
-				print(f'[FAILED] {account_name}: stopping retries because the GitHub profile requires login')
+			status = get_profile_status(provider_name, profile_name, profile_root=get_profile_root())
+			if hint := _profile_action_hint(status, profile_name):
+				print(f'[FAILED] {account_name}: {hint}')
 				return last_result
 
 		if attempt < max_attempts:
@@ -1780,6 +1796,56 @@ async def check_in_account_with_retries(
 
 	print(f'[FAILED] {account_name}: check-in failed after {max_attempts} attempts')
 	return last_result
+
+
+async def show_balances(selected: str | None = None) -> int:
+	"""Read fresh balances using the saved identities, independently of daily OAuth."""
+	accounts = load_all_accounts() or []
+	config = AppConfig.load_from_env()
+	entries = [(a.get_display_name(i), a) for i, a in enumerate(accounts)]
+	if selected is not None:
+		entries = [(name, a) for name, a in entries if name == selected]
+	if not entries:
+		print('[FAILED] 未找到指定账号，请用 list 查看已配置的名称。')
+		return 1
+	slots = asyncio.Semaphore(min(get_checkin_concurrency(), 3))
+
+	async def read(name, account):
+		async with slots:
+			provider = config.get_provider(account.provider)
+			if provider is None:
+				return name, {'error': '账号服务未配置'}
+			cookies, user = parse_cookies(account.cookies), account.api_user
+			if account.uses_github_browser():
+				session = load_last_session(name) or {}
+				marker = read_profile_marker(account.provider, account.browser_profile or name, profile_root=get_profile_root())
+				user = marker.get('api_user') or session.get('api_user')
+				cookies = session.get('cookies') if str(user) == str(session.get('api_user')) else None
+			if not user:
+				return name, {'error': '缺少已绑定的账号身份'}
+			if not cookies and not account.uses_github_browser():
+				return name, {'error': '没有可用的登录会话'}
+			try:
+				result = await query_session_user_info(account, name, provider, cookies, str(user)) or {'error': '余额接口未返回数据'}
+				if not user_info_has_balance(result):
+					result['last_reading'] = balance_history.last_reading(provider.domain, user)
+				return name, result
+			except Exception as exc:
+				return name, {'error': f'读取失败（{type(exc).__name__}）', 'last_reading': balance_history.last_reading(provider.domain, user)}
+
+	limits_token = cooldowns.set({})
+	try:
+		results = await asyncio.gather(*(read(name, account) for name, account in entries))
+	finally:
+		cooldowns.reset(limits_token)
+	for name, result in results:
+		if user_info_has_balance(result):
+			print(f'[OK] {name}  余额 ${result["quota"]:.2f}  已使用 ${result["used_quota"]:.2f}')
+		else:
+			reason = result.get('error', '余额不可用')
+			prior = result.get('last_reading')
+			print(f'[FAILED] {name}  {reason}' + (' · ' + balance_history.format_reading(prior) if prior else ''))
+	return 0 if all(user_info_has_balance(result) for _, result in results) else 1
 
 
 async def process_account_for_main(
@@ -1795,22 +1861,34 @@ async def process_account_for_main(
 	need_notify = False
 
 	try:
-		success, user_info_before, user_info_after = await check_in_account_with_retries(account, account_index, app_config)
+		success, user_info_before, user_info_after = await check_in_account_with_retries(
+			account, account_index, app_config
+		)
 		account_detail['success'] = success
+
+		if success and not user_info_has_balance(user_info_after):
+			need_notify = True
+			if user_info_after and user_info_after.get('error'):
+				account_detail['balance_hint'] = user_info_after['error']
 
 		if not success:
 			need_notify = True
+			if user_info_after and user_info_after.get('error'):
+				account_detail['failure_hint'] = user_info_after['error']
+			if user_info_has_balance(user_info_before):
+				account_detail['before_quota'] = user_info_before['quota']
 			if account.uses_github_browser():
 				profile_name = account.browser_profile or account_name
-				if get_profile_status(
+				status = get_profile_status(
 					account.provider,
 					profile_name,
 					profile_root=get_profile_root(),
-				) == 'expired':
-					account_detail['failure_hint'] = f'需要重新登录: {CLI_COMMAND} add {profile_name}'
+				)
+				if hint := _profile_action_hint(status, profile_name):
+					account_detail['failure_hint'] = hint
 			print(f'[NOTIFY] {account_name} failed, will send notification')
 
-		if user_info_after and user_info_after.get('success'):
+		if user_info_has_balance(user_info_after):
 			current_quota = user_info_after['quota']
 			current_used = user_info_after['used_quota']
 			account_detail['after_quota'] = current_quota
@@ -1820,6 +1898,15 @@ async def process_account_for_main(
 			# 后续签到仍可重试，但通知不显示本次增量。
 			if user_info_before and user_info_before.get('success'):
 				account_detail['check_in_reward'] = calculate_check_in_reward(user_info_before, user_info_after)
+
+		if account_detail['after_quota'] is None and account.uses_github_browser():
+			provider = app_config.get_provider(account.provider) if isinstance(app_config, AppConfig) else None
+			if provider:
+				marker = read_profile_marker(account.provider, account.browser_profile or account_name, profile_root=get_profile_root())
+				user = marker.get('api_user') or (load_last_session(account_name) or {}).get('api_user')
+				prior = balance_history.last_reading(provider.domain, user)
+				if prior:
+					account_detail['last_reading'] = prior
 
 		if need_notify:
 			status = '[SUCCESS]' if success else '[FAIL]'
@@ -1861,7 +1948,8 @@ def run_check_in_requests(
 			headers = make_request_headers(provider_config, account, api_user_override)
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-			user_info_before = get_user_info(client, headers, user_info_url)
+			expected_user = api_user_override or account.api_user
+			user_info_before = get_user_info(client, headers, user_info_url, expected_user)
 			if user_info_before and user_info_before.get('success'):
 				print(user_info_before['display'])
 			elif user_info_before:
@@ -1869,10 +1957,10 @@ def run_check_in_requests(
 
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)
-				user_info_after = get_user_info(client, headers, user_info_url)
+				user_info_after = get_user_info(client, headers, user_info_url, expected_user)
 				return success, user_info_before, user_info_after
 
-			user_info_after = get_user_info(client, headers, user_info_url)
+			user_info_after = get_user_info(client, headers, user_info_url, expected_user)
 			if user_info_after and user_info_after.get('success'):
 				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
 				return True, user_info_before, user_info_after
@@ -1885,7 +1973,7 @@ def run_check_in_requests(
 		return False, None, None
 
 
-async def main():
+async def main(*, send_notifications: bool = True):
 	"""主函数"""
 	if is_debug_enabled():
 		print('[INFO] DEBUG_MODE enabled')
@@ -1910,7 +1998,8 @@ async def main():
 	if not accounts:
 		error_msg = '[FAILED] Unable to load account configuration, program exits'
 		print(error_msg)
-		notify.push_message(NOTIFICATION_TITLE, error_msg, msg_type='text')
+		if send_notifications:
+			notify.push_message(NOTIFICATION_TITLE, error_msg, msg_type='text')
 		sys.exit(1)
 
 	print(f'[INFO] Found {len(accounts)} account configurations')
@@ -1970,6 +2059,7 @@ async def main():
 				_current_log.reset(token)
 
 	heartbeat_task = asyncio.create_task(_heartbeat(active_logs)) if parallel_output and not progress_output else None
+	limits_token = cooldowns.set({})
 	oauth_gate_token = _oauth_gate.set(oauth_semaphore)
 	balance_query_gate_token = _balance_query_gate.set(balance_query_gate)
 	try:
@@ -2009,6 +2099,7 @@ async def main():
 	finally:
 		_balance_query_gate.reset(balance_query_gate_token)
 		_oauth_gate.reset(oauth_gate_token)
+		cooldowns.reset(limits_token)
 
 	if progress_output:
 		_print_buffered_account_logs(account_logs, account_results, include_success=is_debug_enabled())
@@ -2037,9 +2128,7 @@ async def main():
 		else:
 			print('[INFO] No balance changes detected')
 
-	if current_balance_hash:
-		save_balance_hash(current_balance_hash)
-
+	notification_failed = False
 	if should_send_notification(need_notify=need_notify, balance_changed=balance_changed):
 		execution_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 		notify_content = format_daily_notification(
@@ -2061,24 +2150,31 @@ async def main():
 			notify_content += f'\n\n{screenshot_hint}'
 
 		print(notify_content)
-		notify.push_message(NOTIFICATION_TITLE, notify_content, msg_type='text')
-		print('[NOTIFY] Notification sent due to failures or balance changes')
+		if send_notifications:
+			notification_failed = notify.push_message(NOTIFICATION_TITLE, notify_content, msg_type='text') is False
 	else:
 		print('[INFO] All accounts successful and no balance changes detected, notification skipped')
 
-	sys.exit(0 if success_count > 0 else 1)
+	if len(current_balances) == total_count and current_balance_hash and send_notifications and not notification_failed:
+		save_balance_hash(current_balance_hash)
+	if success_count < total_count:
+		sys.exit(1)
+	sys.exit(2 if notification_failed else 0)
 
 
 def run_main():
 	"""运行主函数的包装函数"""
 	try:
 		args = sys.argv[1:]
-		if not args:
+		if not args or args == ['--no-notify']:
 			configure_macos_background_browser()
-			asyncio.run(main())
+			asyncio.run(main(send_notifications=False) if args else main())
 			return
 
 		command = args[0]
+		if command == 'balance' and len(args) in (1, 2):
+			configure_macos_background_browser()
+			sys.exit(asyncio.run(show_balances(args[1] if len(args) == 2 else None)))
 		if command == 'add' and len(args) == 2:
 			sys.exit(asyncio.run(run_profile_add(DEFAULT_PROFILE_PROVIDER, args[1])))
 		if command == 'list' and len(args) == 1:

@@ -18,10 +18,10 @@ class NotificationKit:
 		try:
 			payload = response.json()
 		except ValueError:
-			return response
+			raise RuntimeError(f'{service} returned a non-JSON receipt') from None
 
-		if not isinstance(payload, dict):
-			return response
+		if not isinstance(payload, dict) or not any(key in payload for key in ('code', 'StatusCode', 'errcode')):
+			raise RuntimeError(f'{service} returned no delivery status')
 
 		error_msg = payload.get('errmsg') or payload.get('message') or payload.get('msg') or payload.get('error')
 		if payload.get('ok') is False:
@@ -51,11 +51,18 @@ class NotificationKit:
 		self._post_json('Feishu', self.feishu_webhook, data)
 
 	def push_message(self, title: str, content: str, msg_type: Literal['text'] = 'text'):
+		if not self.feishu_webhook:
+			print('[Feishu]: 未配置通知，已跳过。')
+			return None
 		try:
 			self.send_feishu(title, content)
 			print('[Feishu]: Message push successful!')
+			return True
+		except httpx.HTTPError as exc:
+			print(f'[Feishu]: Message push failed ({type(exc).__name__})')
 		except Exception as e:
 			print(f'[Feishu]: Message push failed! Reason: {str(e)}')
+		return False
 
 
 notify = NotificationKit()

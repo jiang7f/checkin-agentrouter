@@ -28,7 +28,7 @@ def test_format_daily_notification_shows_check_in_rewards_without_usage():
 		execution_time='2026-07-08 16:25:11',
 	)
 
-	assert content.splitlines()[0] == '每日签到成功'
+	assert content.splitlines()[0] == '每日签到未全部完成'
 	assert '结果: 2/3' in content
 	assert '余额：' in content
 	assert line_containing(content, 'profile_main').startswith('✅ profile_main')
@@ -112,6 +112,7 @@ def test_should_not_send_notification_without_event(monkeypatch):
 	[
 		('valid', None),
 		('expired', '需要重新登录: checkin-agentrouter add profile_main'),
+		('verification_required', 'GitHub 授权需要双重验证，请运行 checkin-agentrouter add profile_main'),
 	],
 )
 async def test_failed_github_account_only_suggests_login_when_profile_expired(

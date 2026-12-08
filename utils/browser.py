@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urljoin, urlsplit
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -156,6 +157,7 @@ class BrowserLoginResult:
 	cookies: dict[str, str]
 	api_user: str | None = None
 	user_profile: dict | None = None
+	live_balance: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -403,12 +405,22 @@ def _extract_user_profile(payload: object) -> dict | None:
 	return None
 
 
-async def _parse_user_self_response(response) -> dict | None:
-	if USER_SELF_API_SUFFIX not in response.url or response.status != 200:
+def is_user_info_response(response, expected_url: str) -> bool:
+	target, expected = urlsplit(response.url), urlsplit(expected_url)
+	return (
+		(target.scheme, target.netloc, target.path) == (expected.scheme, expected.netloc, expected.path)
+		and response.request.method == 'GET'
+	)
+
+
+async def _parse_user_self_response(response, expected_url: str) -> dict | None:
+	if not is_user_info_response(response, expected_url) or response.status != 200:
 		return None
 	try:
 		payload = await response.json()
 	except Exception:  # nosec B110
+		return None
+	if not isinstance(payload, dict) or payload.get('success') is not True:
 		return None
 	return _extract_user_profile(payload)
 
@@ -605,17 +617,21 @@ async def wait_for_logged_in(page: Page, timeout_ms: int = SESSION_WAIT_TIMEOUT_
 	return False
 
 
-async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) -> dict | None:
+async def verify_browser_login(
+	page: Page, console_url: str, timeout_ms: int, *, on_live_profile=None, user_info_path: str = USER_SELF_API_SUFFIX
+) -> dict | None:
 	"""跳转 /console，通过响应、localStorage 或主动查询确认登录用户。"""
 	captured_profile: dict | None = None
+	live_received = asyncio.Event()
+	user_url = urljoin(console_url, user_info_path)
 
 	async def on_response(response) -> None:
 		nonlocal captured_profile
-		if captured_profile is not None:
-			return
-		profile = await _parse_user_self_response(response)
+		profile = await _parse_user_self_response(response, user_url)
 		if profile:
 			captured_profile = profile
+			if on_live_profile is not None and on_live_profile(profile):
+				live_received.set()
 
 	page.on('response', on_response)
 	try:
@@ -638,6 +654,12 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 
 			if attempt < 5:
 				await asyncio.sleep(0.5)
+		if on_live_profile is not None and captured_profile and not live_received.is_set():
+			# The dashboard can render its cached identity just before its fresh balance arrives.
+			try:
+				await asyncio.wait_for(live_received.wait(), min(1.5, timeout_ms / 1000))
+			except TimeoutError:
+				pass
 	finally:
 		page.remove_listener('response', on_response)
 
