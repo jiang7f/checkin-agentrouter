@@ -77,7 +77,7 @@ curl -I --proxy http://127.0.0.1:7890 https://agentrouter.org
 uv run python checkin.py add main
 ```
 
-每个账号只运行一次 `add <名称>` 即可完成绑定。已有账号会复用该名称的浏览器资料。GitHub 可能直接返回 AgentRouter，也可能要求登录、授权或双重验证，按窗口提示操作即可。收到 AgentRouter 的成功回调并确认登录会话后，临时绑定窗口会自动关闭，终端显示“授权已确认，账号已保存”。
+运行 `add <名称>` 会在启用 Chromium 沙箱的窗口中绑定账号。已有账号会复用该名称的浏览器资料。GitHub 可能直接返回 AgentRouter，也可能要求登录、授权或双重验证，按窗口提示操作即可。收到 AgentRouter 的成功回调并确认登录会话后，临时绑定窗口会自动关闭，终端显示“授权已确认，账号已保存”。
 
 `main` 只是本地显示名称，不需要与 GitHub 用户名相同。添加第二个账号时，要在新窗口中确认登录的是目标 GitHub 账号。
 

@@ -974,7 +974,7 @@ async def perform_github_browser_login(
 	if limit := remaining_limit(provider_config.domain):
 		raise limit
 	try:
-		context = await launch_login_context(settings, use_proxy=provider_config.use_proxy)
+		context = await launch_login_context(settings, use_proxy=provider_config.use_proxy, require_sandbox=interactive)
 	except Exception as exc:
 		print(f'[FAILED] {account_name}: 浏览器启动失败（{type(exc).__name__}）')
 		return None

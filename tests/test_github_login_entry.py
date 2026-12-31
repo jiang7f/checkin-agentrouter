@@ -1,5 +1,6 @@
 import asyncio
 import os
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
@@ -8,7 +9,12 @@ import pytest
 from playwright.async_api import Locator, async_playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
-from utils.browser import click_github_login_entry, watch_github_login_start
+from utils.browser import (
+	click_github_login_entry,
+	launch_login_context,
+	load_browser_login_settings,
+	watch_github_login_start,
+)
 
 
 async def test_does_not_click_again_if_the_click_result_is_lost():
@@ -23,16 +29,30 @@ async def test_does_not_click_again_if_the_click_result_is_lost():
 
 
 @pytest.fixture
-async def context():
-	async with async_playwright() as playwright:
-		binary = os.getenv('CHECKIN_TEST_CHROMIUM', playwright.chromium.executable_path)
+async def context(tmp_path, monkeypatch):
+	binary = os.getenv('CHECKIN_TEST_CHROMIUM')
+	if not binary:
+		async with async_playwright() as playwright:
+			binary = playwright.chromium.executable_path
 		if not Path(binary).is_file():
 			pytest.skip('Set CHECKIN_TEST_CHROMIUM to run the offline Chromium login tests')
-		browser = await playwright.chromium.launch(headless=True, executable_path=binary)
-		try:
-			yield await browser.new_context(service_workers='block')
-		finally:
-			await browser.close()
+	monkeypatch.setenv('CLOAKBROWSER_BINARY_PATH', binary)
+	monkeypatch.setenv('CLOAKBROWSER_AUTO_UPDATE', 'false')
+	monkeypatch.setenv('CHECKIN_BROWSER_PROFILE_DIR', str(tmp_path))
+	settings = replace(load_browser_login_settings('binding', 'agentrouter'), headless=True, humanize=False)
+	binding = await launch_login_context(settings, require_sandbox=True)
+	try:
+		yield binding
+	finally:
+		await binding.close()
+
+
+async def test_binding_browser_does_not_disable_sandbox(context):
+	page = context.pages[0]
+	await page.goto('chrome://version')
+	args = (await page.locator('#command_line').inner_text()).split()
+	assert any(arg.startswith('--user-data-dir=') for arg in args)
+	assert '--no-sandbox' not in args
 
 
 @pytest.mark.parametrize('flow', [

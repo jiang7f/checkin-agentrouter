@@ -402,7 +402,8 @@ async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeyp
 		return True
 
 	click = AsyncMock(side_effect=select_github)
-	monkeypatch.setattr(checkin, 'launch_login_context', AsyncMock(return_value=context))
+	launch = AsyncMock(return_value=context)
+	monkeypatch.setattr(checkin, 'launch_login_context', launch)
 	monkeypatch.setattr(checkin, 'prepare_browser_page', AsyncMock())
 	monkeypatch.setattr(checkin, 'fresh_provider_session', lambda *args: nullcontext())
 	monkeypatch.setattr(checkin, 'click_github_login_entry', click)
@@ -442,6 +443,7 @@ async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeyp
 	else:
 		click.assert_not_awaited()
 	result = await asyncio.wait_for(task, 1)
+	launch.assert_awaited_once_with(settings, use_proxy=provider.use_proxy, require_sandbox=True)
 	context.new_page.assert_not_awaited()  # Reuse the initial blank tab.
 	context.close.assert_awaited_once()
 	if flow in ('cancel', 'no_session'):

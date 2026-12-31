@@ -223,7 +223,9 @@ class _EphemeralBrowserContext:
 			await self._browser.close()
 
 
-async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: bool = False) -> BrowserContext:
+async def launch_login_context(
+	settings: BrowserLoginSettings, *, use_proxy: bool = False, require_sandbox: bool = False,
+) -> BrowserContext:
 	_ensure_binary_path(settings)
 
 	launch_kwargs: dict = {
@@ -231,6 +233,9 @@ async def launch_login_context(settings: BrowserLoginSettings, *, use_proxy: boo
 		'humanize': settings.humanize,
 		'viewport': {'width': 1920, 'height': 1080},
 	}
+	if require_sandbox:
+		# CloakBrowser's default flags and Playwright independently add --no-sandbox.
+		launch_kwargs.update(stealth_args=False, chromium_sandbox=True)
 	if settings.humanize:
 		launch_kwargs['human_preset'] = 'careful'
 
