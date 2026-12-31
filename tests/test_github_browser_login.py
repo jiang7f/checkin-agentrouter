@@ -92,6 +92,8 @@ async def test_scheduled_auth_requires_official_receipt_and_matching_account(mon
 	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
 	settings = BrowserLoginSettings(True, False, 300, tmp_path, None, True, 'chosen')
 	page, context = MagicMock(), MagicMock()
+	page.url = 'about:blank'
+	page.add_init_script = AsyncMock()
 	page.is_closed.return_value = False
 	context.pages = [page]
 	context.close = AsyncMock()
@@ -354,13 +356,17 @@ async def test_check_in_account_does_not_expire_profile_on_transient_login_failu
 	assert not is_profile_expired('agentrouter', 'profile_main', profile_root=profile_root)
 
 
-@pytest.mark.parametrize('flow', ['remembered', 'approval', 'two_factor', 'retry', 'cancel', 'no_session'])
+@pytest.mark.parametrize('flow', ['remembered', 'existing_popup', 'approval', 'two_factor', 'retry', 'cancel', 'no_session'])
 async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeypatch, tmp_path, flow):
 	provider = ProviderConfig(name='agentrouter', domain='https://agentrouter.org')
 	callback = provider.domain + provider.github_auth_path
 	self_url = provider.domain + provider.user_info_path
-	listeners, tab_listeners = {}, {}
+	listeners, tab_listeners, tab_events = {}, {}, {}
 	page, context = MagicMock(), MagicMock()
+	context.pages = [page]
+	page.url = 'about:blank'
+	page.add_init_script = AsyncMock()
+	page.on.side_effect = tab_events.__setitem__
 	page.once.side_effect = tab_listeners.__setitem__
 	context.on.side_effect = context.once.side_effect = listeners.__setitem__
 	context.close = AsyncMock()
@@ -378,6 +384,10 @@ async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeyp
 		if flow == 'remembered':
 			await respond(callback, identity)
 			page.url = provider.domain + '/console'
+		if flow == 'existing_popup':
+			popup = MagicMock()
+			popup.url = 'https://github.com/login'
+			await tab_events['popup'](popup)  # Opener is still on the provider login page.
 		launched.set()
 
 	page.goto = AsyncMock(side_effect=navigate)
@@ -399,7 +409,11 @@ async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeyp
 	monkeypatch.setattr(checkin, 'wait_for_session_cookie', AsyncMock(return_value=flow != 'no_session'))
 	task = asyncio.create_task(checkin.perform_github_browser_login('llj', provider, 'agentrouter', settings, interactive=True))
 	await asyncio.wait_for(launched.wait(), 1)
-	if flow != 'remembered':
+	if flow == 'existing_popup':
+		assert not task.done()
+		click.assert_not_awaited()
+		await respond(callback, identity)
+	elif flow != 'remembered':
 		await asyncio.wait_for(entry_started.wait(), 1)
 		click.assert_awaited_once()
 		# Navigation, a pre-existing self response, and closing the GitHub popup are insufficient.
@@ -428,6 +442,7 @@ async def test_add_waits_for_agentrouter_identity_and_closes_its_context(monkeyp
 	else:
 		click.assert_not_awaited()
 	result = await asyncio.wait_for(task, 1)
+	context.new_page.assert_not_awaited()  # Reuse the initial blank tab.
 	context.close.assert_awaited_once()
 	if flow in ('cancel', 'no_session'):
 		assert result is None

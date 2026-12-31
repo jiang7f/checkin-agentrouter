@@ -376,6 +376,7 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_session_cookie,
 	wait_for_waf_ready,
+	watch_github_login_start,
 )
 from utils.config import AccountConfig, AppConfig, load_accounts_config, load_agentrouter_profile_accounts
 from utils.debug import debug_print, is_debug_enabled
@@ -864,7 +865,7 @@ def _capture_authorized_user(context, binding_page, provider_config, *, balances
 	return future
 
 
-async def _finish_interactive_binding(page, account_name, provider_config, timeout_ms, authorized_user):
+async def _finish_interactive_binding(page, account_name, provider_config, timeout_ms, authorized_user, started):
 	"""Let GitHub choose which steps to show; wait for the provider across all tabs."""
 	print(f'[SETUP] {account_name}: 按页面提示完成登录或授权。如需双重验证，请在窗口内完成。')
 	print('[SETUP] AgentRouter 确认后，窗口会自动关闭。')
@@ -875,12 +876,12 @@ async def _finish_interactive_binding(page, account_name, provider_config, timeo
 	) == (login.scheme, login.netloc, login.path.rstrip('/'))
 	entry_task = None
 	try:
-		if on_login and not authorized_user.done():
+		if on_login and not started.is_set() and not authorized_user.done():
 			entry_task = asyncio.create_task(click_github_login_entry(
-				page, min(timeout_ms, 30_000), provider=provider_config.name, account_name=account_name
+				page, min(timeout_ms, 30_000), started=started, provider=provider_config.name, account_name=account_name
 			))
 			await asyncio.wait((entry_task, authorized_user), return_when=asyncio.FIRST_COMPLETED)
-			if not authorized_user.done() and (entry_task.exception() or not entry_task.result()):
+			if not authorized_user.done() and not started.is_set() and (entry_task.exception() or not entry_task.result()):
 				print('[SETUP] 如仍在 AgentRouter 登录页，请在该窗口选择 GitHub 登录。')
 		# There is no time limit on the user's password, consent or second factor.
 		profile = await authorized_user
@@ -895,17 +896,19 @@ async def _finish_interactive_binding(page, account_name, provider_config, timeo
 	return profile
 
 
-async def _finish_scheduled_binding(context, page, account_name, provider_config, timeout_ms, authorized_user):
+async def _finish_scheduled_binding(binding_tabs, page, account_name, provider_config, timeout_ms, authorized_user, started):
 	"""Wait across the opener and popup for the site's authenticated OAuth receipt."""
 	loop = asyncio.get_running_loop()
 	deadline = loop.time() + timeout_ms / 1000
 	click = asyncio.create_task(click_github_login_entry(
-		page, min(timeout_ms, 30_000), provider=provider_config.name, account_name=account_name
+		page, min(timeout_ms, 30_000), started=started, provider=provider_config.name, account_name=account_name
 	))
 	confirmations = {}
 	try:
 		while not authorized_user.done():
-			for tab in context.pages:
+			for tab in tuple(binding_tabs):
+				if tab.is_closed():
+					continue
 				status = await _github_required_action(tab)
 				if status:
 					set_profile_status(provider_config.name, account_name, status, profile_root=get_profile_root())
@@ -976,7 +979,8 @@ async def perform_github_browser_login(
 		print(f'[FAILED] {account_name}: 浏览器启动失败（{type(exc).__name__}）')
 		return None
 	try:
-		page = await context.new_page()
+		pages = context.pages
+		page = pages[0] if len(pages) == 1 and pages[0].url == 'about:blank' else await context.new_page()
 		async with fresh_provider_session(context, page, provider_config):
 			await prepare_browser_page(page)
 			balances = {}
@@ -984,13 +988,14 @@ async def perform_github_browser_login(
 			identity = _capture_authorized_user(
 				context, page, provider_config, balances=balances, balance_ready=balance_ready, interactive=interactive
 			)
-			await page.goto(provider_config.domain + provider_config.login_path,
-				wait_until='domcontentloaded', timeout=min(timeout_ms, 60_000))
+			login_url = provider_config.domain + provider_config.login_path
+			started, binding_tabs = await watch_github_login_start(page, login_url)
+			await page.goto(login_url, wait_until='domcontentloaded', timeout=min(timeout_ms, 60_000))
 			if interactive:
-				profile = await _finish_interactive_binding(page, account_name, provider_config, timeout_ms, identity)
+				profile = await _finish_interactive_binding(page, account_name, provider_config, timeout_ms, identity, started)
 			else:
-				profile = await _finish_scheduled_binding(context, page, settings.browser_profile or account_name,
-					provider_config, timeout_ms, identity)
+				profile = await _finish_scheduled_binding(binding_tabs, page, settings.browser_profile or account_name,
+					provider_config, timeout_ms, identity, started)
 			if not profile:
 				raise CheckinDeferred('账号窗口已关闭，官网授权尚未确认。')
 			user = str(profile['id'])

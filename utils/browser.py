@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -12,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
+
+from playwright.async_api import Error as PlaywrightError
 
 from utils.debug import debug_print, is_debug_enabled
 from utils.popups import dismiss_popups, setup_popup_guard
@@ -27,22 +30,15 @@ EMAIL_LOGIN_BUTTON_NAMES = (
 	re.compile(r'Sign in with Email', re.I),
 	re.compile(r'Sign in with Email or Username', re.I),
 )
-GITHUB_LOGIN_BUTTON_NAMES = (
-	re.compile(r'GitHub', re.I),
-	re.compile(r'Github', re.I),
-)
 EMAIL_LOGIN_ENTRY_SELECTORS = (
 	'.semi-card button:has(.semi-icon-mail):not(form.semi-form button)',
 	'.semi-card button:has([aria-label="mail"]):not(form.semi-form button)',
 	'.semi-card button.semi-button-primary:has(.semi-icon-mail)',
 	'button:has(.semi-icon-mail):not(form.semi-form button)',
 )
-GITHUB_LOGIN_ENTRY_SELECTORS = (
-	'.semi-card button:has(.semi-icon-github)',
-	'.semi-card button:has([aria-label*="github" i])',
-	'button:has(.semi-icon-github)',
-	'button:has([aria-label*="github" i])',
-	'a[href*="github" i]',
+GITHUB_LOGIN_ENTRY_SELECTOR = (
+	'button:has(.semi-icon-github):visible, button:has([aria-label*="github" i]):visible, '
+	'a[href^="https://github.com/login/oauth/authorize"]:visible'
 )
 LOGIN_PAGE_READY_SELECTORS = (
 	'.semi-card button:has(.semi-icon-mail)',
@@ -981,51 +977,114 @@ async def login_with_email_form(
 	await submit_login_form(page, timeout_ms)
 
 
+async def watch_github_login_start(page: Page, login_url: str) -> tuple[asyncio.Event, set[Page]]:
+	"""Observe only this login page and its popups, starting before navigation."""
+	started = asyncio.Event()
+	tabs = set()
+	login = urlsplit(login_url)
+
+	async def note_started():
+		if started.is_set():
+			return
+		started.set()
+		# The site can open GitHub while the native click is still waiting for a
+		# disabled button. Disarm that click in the opener document as well.
+		if not page.is_closed() and urlsplit(page.url).netloc == login.netloc:
+			try:
+				await page.evaluate('() => window.__checkinGitHubEntry?.observe()')
+			except PlaywrightError:  # The opener may navigate or close.
+				pass
+
+	async def watch_tab(tab):
+		tabs.add(tab)
+		tab.on('popup', watch_tab)
+
+		async def observe(url):
+			target = urlsplit(url)
+			if (target.scheme, target.netloc) == ('https', 'github.com') and (
+				target.path == '/login' or target.path.startswith(('/login/', '/sessions/'))
+			):
+				await note_started()
+		async def on_navigation(frame):
+			if frame == tab.main_frame:
+				await observe(frame.url)
+		tab.on('framenavigated', on_navigation)
+		await observe(tab.url)
+
+	async def on_request(request):
+		target = urlsplit(request.url)
+		if (target.scheme, target.netloc, target.path, request.method) == (login.scheme, login.netloc, '/api/oauth/state', 'GET'):
+			await note_started()
+
+	await watch_tab(page)
+	page.on('request', on_request)
+	# A manual click can precede the request and popup, even across a re-render.
+	# Only suppress overlapping clicks while our native click is in flight.
+	origin = json.dumps(f'{login.scheme}://{login.netloc}')
+	login_path = json.dumps(login.path.rstrip('/'))
+	await page.add_init_script(f"""(() => {{
+		if (window !== window.top || location.origin !== {origin}) return;
+		const onLogin = () => location.pathname.replace(/\\/$/, '') === {login_path};
+		let selected = false, armed = false;
+		window.addEventListener('click', e => {{
+			const el = e.target.closest?.('button,a,[role="button"]');
+			if (onLogin() && el && (/github/i.test(el.textContent + ' ' + el.getAttribute('aria-label')) ||
+				el.querySelector('.semi-icon-github, [aria-label*="github" i]') ||
+				el.matches('a[href^="https://github.com/login/oauth/authorize"]'))) {{
+				if (armed && selected) {{ e.preventDefault(); e.stopImmediatePropagation(); }}
+				selected = true;
+			}}
+		}}, true);
+		window.__checkinGitHubEntry = {{
+			observe() {{ selected = true; }},
+			arm() {{
+				if (!onLogin()) return 'away';
+				if (selected) return 'started';
+				armed = true;
+				return 'ready';
+			}},
+			release() {{ armed = false; return selected; }}
+		}};
+	}})()""")
+	return started, tabs
+
+
 async def click_github_login_entry(
 	page: Page,
 	timeout_ms: int,
 	*,
+	started: asyncio.Event,
 	provider: str = '',
 	account_name: str = '',
 ) -> bool:
-	"""在登录页点击 GitHub 登录入口。"""
+	"""Start OAuth once or join an existing attempt. Only the provider confirms success."""
+	if started.is_set():
+		return True
 	deadline = time.monotonic() + timeout_ms / 1000
-
+	entry = page.get_by_role('button', name=re.compile(r'GitHub', re.I)).or_(page.locator(GITHUB_LOGIN_ENTRY_SELECTOR)).first
+	dispatched = False
 	try:
-		await _wait_for_login_page_ready(page, min(timeout_ms, WAF_READY_TIMEOUT_MS))
-	except Exception:  # nosec B110
-		pass
-
-	while time.monotonic() < deadline:
-		await _dismiss_blocking_overlays(page)
-
-		for selector in GITHUB_LOGIN_ENTRY_SELECTORS:
-			locators = page.locator(selector)
+		await entry.wait_for(state='visible', timeout=timeout_ms)
+		if started.is_set():
+			return True
+		phase = await page.evaluate('() => window.__checkinGitHubEntry?.arm()')
+		if phase != 'ready':
+			return phase == 'started' or started.is_set()
+		try:
+			if not started.is_set():
+				remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+				await entry.click(timeout=remaining_ms)
+			return True
+		finally:
 			try:
-				count = await locators.count()
-			except Exception:  # nosec B112
-				continue
-			for index in range(count):
-				button = locators.nth(index)
-				try:
-					if await button.is_visible() and await _click_locator(button):
-						return True
-				except Exception:  # nosec B112
-					continue
-
-		for pattern in GITHUB_LOGIN_BUTTON_NAMES:
-			for scope in (page.locator('.semi-card'), page):
-				try:
-					button = scope.get_by_role('button', name=pattern).first
-					if await button.is_visible() and await _click_locator(button):
-						return True
-				except Exception:  # nosec B112
-					continue
-
-		await asyncio.sleep(0.5)
-
-	debug_print(f'[INFO] GitHub login entry not found on {page.url}')
-	if provider and account_name:
+				dispatched = await page.evaluate('() => window.__checkinGitHubEntry?.release()')
+			except PlaywrightError:  # Navigation or closure can destroy the execution context.
+				dispatched = None
+	except PlaywrightError:
+		# A timed-out click may already have reached the site. Never force a second one.
+		if started.is_set() or dispatched is not False:
+			return True
+	if provider and account_name and not page.is_closed():
 		await save_login_screenshot(page, provider, account_name, 'github-entry-timeout')
 	return False
 
